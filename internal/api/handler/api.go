@@ -282,7 +282,7 @@ func RegisterHandlers(server *api.Server, logger *zap.SugaredLogger, db *gorm.DB
 	rulesGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
 	rulesHandler.Register(rulesGroup, ruleGuard)
 
-	effectsHandler := NewEffectsHandler(logger, db, config)
+	effectsHandler := NewEffectsHandler(logger, db, config).WithJobs(services.EffectorJobs)
 	effectsHandler.RegisterRuleEffects(rulesGroup, ruleGuard)
 	effectsGroup := server.API().Group("/effects")
 	effectsGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
@@ -294,10 +294,15 @@ func RegisterHandlers(server *api.Server, logger *zap.SugaredLogger, db *gorm.DB
 
 	// Agent routes are guarded per route (R40): list/get need agent:read, writes and keys stay
 	// admin:manage. The builtin PDP still requires the admin check for users on agent:*.
-	agentHandler := NewAgentHandler(logger, db)
+	agentHandler := NewAgentHandler(logger, db).WithRulesLifecycle(services.RulesLifecycle)
 	agentsGroup := server.API().Group("/admin/agents")
 	agentsGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
 	agentHandler.Register(agentsGroup, agentGuard.Read(), pep.Authorize(authz.ResourceAdmin, authz.ActionManage))
+
+	// An agent's effector side: agent:read to view, admin:manage to change.
+	effectorAdminGroup := server.API().Group("/admin/agents")
+	effectorAdminGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
+	NewEffectorAdminHandler(logger, effectorSvc).Register(effectorAdminGroup, agentGuard.Read(), pep.Authorize(authz.ResourceAdmin, authz.ActionManage))
 
 	// Admin agent-configuration routes, on their own group object so they inherit no group
 	// guard (same prefix; precedent /admin/users).

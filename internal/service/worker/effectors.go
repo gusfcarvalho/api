@@ -161,9 +161,91 @@ func (w *DomainEventsPruneWorker) Work(ctx context.Context, _ *river.Job[DomainE
 	return nil
 }
 
-// domainEventsPeriodicJobs dispatches the outbox every 2s and prunes it daily.
+// Job kinds of retention and the now sweep.
+const (
+	JobKindEffectsPrune = "effects.prune"
+	JobKindRulesSweep   = "rules.sweep"
+)
+
+// rulesSweepInterval is how often rules whose `when` references now are re-evaluated.
+const rulesSweepInterval = time.Minute
+
+// EffectsPruneArgs are the (empty) args of the hourly retention job.
+type EffectsPruneArgs struct{}
+
+// Kind implements river.JobArgs.
+func (EffectsPruneArgs) Kind() string { return JobKindEffectsPrune }
+
+// EffectsPruneWorker deletes what's past effects.Retention: effect history and deliveries,
+// processed outbox rows, and soft-deleted rules and rule actions with their effects.
+type EffectsPruneWorker struct {
+	river.WorkerDefaults[EffectsPruneArgs]
+	db     *gorm.DB
+	logger *zap.SugaredLogger
+	now    func() time.Time
+}
+
+// NewEffectsPruneWorker builds the worker.
+func NewEffectsPruneWorker(db *gorm.DB, logger *zap.SugaredLogger) *EffectsPruneWorker {
+	if logger == nil {
+		logger = zap.NewNop().Sugar()
+	}
+	return &EffectsPruneWorker{db: db, logger: logger, now: time.Now}
+}
+
+// Work implements river.Worker.
+func (w *EffectsPruneWorker) Work(ctx context.Context, _ *river.Job[EffectsPruneArgs]) error {
+	res, err := effects.Prune(ctx, w.db, w.now().Add(-effects.Retention))
+	if err != nil {
+		return err
+	}
+	if res != (effects.PruneResult{}) {
+		w.logger.Infow("Pruned effector data", "history", res.History, "deliveries", res.Deliveries,
+			"domain_events", res.DomainEvents, "rules", res.Rules, "rule_actions", res.RuleActions)
+	}
+	return nil
+}
+
+// RulesSweepArgs are the (empty) args of the periodic now sweep.
+type RulesSweepArgs struct{}
+
+// Kind implements river.JobArgs.
+func (RulesSweepArgs) Kind() string { return JobKindRulesSweep }
+
+// RulesSweepWorker re-evaluates rules whose `when` references now (their result can change
+// without a write) by enqueuing a backfill of each, at most one per rule per interval.
+type RulesSweepWorker struct {
+	river.WorkerDefaults[RulesSweepArgs]
+	engine *effects.Engine
+}
+
+// Work implements river.Worker.
+func (w *RulesSweepWorker) Work(ctx context.Context, _ *river.Job[RulesSweepArgs]) error {
+	ids, err := w.engine.NowDependentRules(ctx)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	client, err := river.ClientFromContextSafely[pgx.Tx](ctx)
+	if err != nil {
+		return fmt.Errorf("rules sweep: %w", err)
+	}
+	params := make([]river.InsertManyParams, 0, len(ids))
+	for _, id := range ids {
+		params = append(params, river.InsertManyParams{
+			Args: rules.BackfillArgs{RuleID: id},
+			InsertOpts: &river.InsertOpts{Queue: RulesQueue, MaxAttempts: 5,
+				UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: rulesSweepInterval}},
+		})
+	}
+	_, err = client.InsertMany(ctx, params)
+	return err
+}
+
+// domainEventsPeriodicJobs dispatches the outbox every 2s, prunes effector data hourly and
+// sweeps now-dependent rules every minute. (domain-events.prune is still registered for
+// jobs already queued; effects.prune prunes the outbox now.)
 func domainEventsPeriodicJobs() []*river.PeriodicJob {
-	daily, _ := cron.ParseStandard("@daily")
+	hourly, _ := cron.ParseStandard("@hourly")
 	return []*river.PeriodicJob{
 		river.NewPeriodicJob(
 			river.PeriodicInterval(domainEventsDispatchInterval),
@@ -173,12 +255,19 @@ func domainEventsPeriodicJobs() []*river.PeriodicJob {
 			&river.PeriodicJobOpts{RunOnStart: true},
 		),
 		river.NewPeriodicJob(
-			daily,
+			hourly,
 			func() (river.JobArgs, *river.InsertOpts) {
-				return DomainEventsPruneArgs{}, &river.InsertOpts{
+				return EffectsPruneArgs{}, &river.InsertOpts{
 					Queue: "scheduler", MaxAttempts: 3,
-					UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: time.Hour},
+					UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: 30 * time.Minute},
 				}
+			},
+			&river.PeriodicJobOpts{RunOnStart: true},
+		),
+		river.NewPeriodicJob(
+			river.PeriodicInterval(rulesSweepInterval),
+			func() (river.JobArgs, *river.InsertOpts) {
+				return RulesSweepArgs{}, &river.InsertOpts{Queue: RulesQueue, MaxAttempts: 1}
 			},
 			&river.PeriodicJobOpts{RunOnStart: false},
 		),
@@ -363,6 +452,8 @@ func newEffectsEngine(db *gorm.DB, cfg *config.Config, scheduler effects.Schedul
 func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.Pool, engine *effects.Engine, deliverer *effector.Deliverer, logger *zap.SugaredLogger) []*river.PeriodicJob {
 	river.AddWorker(workers, NewDomainEventsDispatchWorker(pool, logger))
 	river.AddWorker(workers, NewDomainEventsPruneWorker(db, logger))
+	river.AddWorker(workers, NewEffectsPruneWorker(db, logger))
+	river.AddWorker(workers, &RulesSweepWorker{engine: engine})
 	river.AddWorker(workers, &RulesEvaluateSubjectWorker{engine: engine})
 	river.AddWorker(workers, &RulesBackfillWorker{engine: engine})
 	river.AddWorker(workers, &EffectsTickWorker{engine: engine})
@@ -386,16 +477,42 @@ func (s *Service) EffectsEngine() rules.Lifecycle {
 	return s.effectsEngine
 }
 
-// newDeliverer builds the effect deliverer from config: the signing key and the delivery
-// timeout.
-func newDeliverer(db *gorm.DB, cfg *config.Config, logger *zap.SugaredLogger) (*effector.Deliverer, error) {
-	signer, err := effector.LoadSigner(cfg.Effector)
-	if err != nil {
-		return nil, err
-	}
-	client := effector.NewClient(signer, cfg.Effector.DeliveryTimeout)
-	return effector.NewDeliverer(db, client, cfg.WebBaseURL, logger), nil
+// EffectorRuntime is the effector rule engine with its workers and periodic jobs, as the
+// worker service runs it.
+type EffectorRuntime struct {
+	// Engine is the rule lifecycle the rule routes apply changes through.
+	Engine *effects.Engine
+	// Periodic are the periodic jobs to add to the River config.
+	Periodic  []*river.PeriodicJob
+	scheduler *riverEffectScheduler
 }
+
+// NewEffectorRuntime registers the effector workers on workers. signer nil loads
+// CCF_EFFECTOR_SIGNING_KEY. Call SetClient once the River client exists.
+func NewEffectorRuntime(workers *river.Workers, db *gorm.DB, pool *pgxpool.Pool, cfg *config.Config, signer *effector.Signer, logger *zap.SugaredLogger) (*EffectorRuntime, error) {
+	scheduler := &riverEffectScheduler{}
+	engine, err := newEffectsEngine(db, cfg, scheduler, logger)
+	if err != nil {
+		return nil, fmt.Errorf("effects engine: %w", err)
+	}
+	if signer == nil {
+		if signer, err = effector.LoadSigner(cfg.Effector); err != nil {
+			return nil, fmt.Errorf("effect deliveries: %w", err)
+		}
+	}
+	deliverer := effector.NewDeliverer(db, effector.NewClient(signer, cfg.Effector.DeliveryTimeout), cfg.WebBaseURL, logger)
+	periodic := registerEffectorWorkers(workers, db, pool, engine, deliverer, logger)
+	return &EffectorRuntime{Engine: engine, Periodic: periodic, scheduler: scheduler}, nil
+}
+
+// SetClient sets the River client jobs are enqueued with.
+func (r *EffectorRuntime) SetClient(client *river.Client[pgx.Tx]) { r.scheduler.client = client }
+
+// Jobs enqueues effector verification and deliveries.
+func (r *EffectorRuntime) Jobs() effector.Jobs { return r.scheduler }
+
+// AddEffectorQueues adds the rule engine's queues to a River config.
+func AddEffectorQueues(riverConfig *river.Config) { addEffectorQueues(riverConfig) }
 
 // EnqueueEffectorVerify enqueues effector.verify for an agent (effector.Jobs).
 func (s *Service) EnqueueEffectorVerify(ctx context.Context, agentID uuid.UUID) error {

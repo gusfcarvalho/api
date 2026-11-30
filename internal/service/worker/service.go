@@ -366,15 +366,12 @@ func NewServiceWithDigest(
 	var effectsEngine *effects.Engine
 	effectScheduler := &riverEffectScheduler{}
 	if effectorsEnabled(digestCfg) {
-		effectsEngine, err = newEffectsEngine(db, digestCfg, effectScheduler, logger)
+		runtime, err := NewEffectorRuntime(workers, db, pgxPool, digestCfg, nil, logger)
 		if err != nil {
-			return nil, fmt.Errorf("effects engine: %w", err)
+			return nil, err
 		}
-		deliverer, err := newDeliverer(db, digestCfg, logger)
-		if err != nil {
-			return nil, fmt.Errorf("effect deliveries: %w", err)
-		}
-		periodicJobs = append(periodicJobs, registerEffectorWorkers(workers, db, pgxPool, effectsEngine, deliverer, logger)...)
+		effectsEngine, effectScheduler = runtime.Engine, runtime.scheduler
+		periodicJobs = append(periodicJobs, runtime.Periodic...)
 	}
 
 	// Create River client with pgxv5 driver

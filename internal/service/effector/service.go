@@ -299,9 +299,9 @@ func (s *Service) DesiredHeldDigest(ctx context.Context, agentID uuid.UUID) (str
 	return HeldDigest(pairs), nil
 }
 
-// Heartbeat handles a heartbeat's effector block: it stores the held digest, compares it
-// with the desired held set, consumes an admin's resync request, and enqueues verification
-// while it's pending.
+// Heartbeat handles a heartbeat's effector block: it stores the held digest, re-checks the
+// agent's rule actions, compares the digest with the desired held set, consumes an admin's
+// resync request, and enqueues verification while it's pending.
 func (s *Service) Heartbeat(ctx context.Context, agentID, instanceID uuid.UUID, block types.EffectorHeartbeat) (*types.EffectorHeartbeatResponse, error) {
 	db := s.db.WithContext(ctx)
 	now := s.now().UTC()
@@ -309,6 +309,10 @@ func (s *Service) Heartbeat(ctx context.Context, agentID, instanceID uuid.UUID, 
 	if err := db.Model(&effectors.AgentEffectorInstance{}).Where("agent_id = ? AND instance_id = ?", agentID, instanceID).
 		Updates(map[string]any{"held_digest": digest, "heartbeat_at": now}).Error; err != nil {
 		return nil, err
+	}
+	// A heartbeat keeps the instance fresh: rule actions degraded while it was stale recover.
+	if err := s.RecheckRuleActions(ctx, s.db, agentID); err != nil {
+		s.logger.Warnw("Failed to re-check the agent's rule actions", "agent_id", agentID, "error", err)
 	}
 	desired, err := s.DesiredHeldDigest(ctx, agentID)
 	if err != nil {

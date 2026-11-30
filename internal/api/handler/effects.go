@@ -10,6 +10,7 @@ import (
 	"github.com/compliance-framework/api/internal/api"
 	"github.com/compliance-framework/api/internal/api/middleware"
 	"github.com/compliance-framework/api/internal/config"
+	"github.com/compliance-framework/api/internal/service/effector"
 	"github.com/compliance-framework/api/internal/service/effects"
 	"github.com/compliance-framework/api/internal/service/relational/effectors"
 	"github.com/compliance-framework/api/sdk/types"
@@ -24,6 +25,7 @@ type EffectsHandler struct {
 	sugar      *zap.SugaredLogger
 	db         *gorm.DB
 	webBaseURL string
+	jobs       effector.Jobs
 }
 
 // NewEffectsHandler builds the handler.
@@ -35,9 +37,16 @@ func NewEffectsHandler(sugar *zap.SugaredLogger, db *gorm.DB, cfg *config.Config
 	return h
 }
 
-// Register mounts /effects/{id}, /history and /deliveries.
+// WithJobs lets the handler enqueue redeliveries.
+func (h *EffectsHandler) WithJobs(jobs effector.Jobs) *EffectsHandler {
+	h.jobs = jobs
+	return h
+}
+
+// Register mounts /effects/{id}, /history, /deliveries and /redeliver.
 func (h *EffectsHandler) Register(g *echo.Group, ruleGuard middleware.ResourceGuard) {
 	g.GET("/:id", h.Get, ruleGuard.Read())
+	g.POST("/:id/redeliver", h.Redeliver, ruleGuard.Update())
 	g.GET("/:id/history", h.History, ruleGuard.Read())
 	g.GET("/:id/deliveries", h.Deliveries, ruleGuard.Read())
 }
@@ -295,4 +304,57 @@ func (h *EffectsHandler) Deliveries(ctx *echo.Context) error {
 		out = append(out, effectDeliveryResponse{Generation: r.Generation, WebhookID: r.WebhookID, Attempt: r.Attempt, StatusCode: r.StatusCode, Error: r.Error, At: r.At})
 	}
 	return ctx.JSON(http.StatusOK, GenericDataListResponse[effectDeliveryResponse]{Data: out})
+}
+
+// Redeliver godoc
+//
+//	@Summary		Redeliver an effect
+//	@Description	Applies an active or finished effect again: a new generation with transition redelivered and the same content, so the agent doesn't drop it as already applied. 409 for a pending or inactive effect.
+//	@Tags			Rules
+//	@Produce		json
+//	@Param			id	path		string	true	"Effect ID"
+//	@Success		200	{object}	handler.GenericDataResponse[handler.effectResponse]
+//	@Failure		400	{object}	api.Error
+//	@Failure		401	{object}	api.Error
+//	@Failure		403	{object}	api.Error
+//	@Failure		404	{object}	api.Error
+//	@Failure		409	{object}	api.Error
+//	@Failure		500	{object}	api.Error
+//	@Failure		503	{object}	api.Error
+//	@Security		OAuth2Password
+//	@Router			/effects/{id}/redeliver [post]
+func (h *EffectsHandler) Redeliver(ctx *echo.Context) error {
+	id, err := uuid.Parse(ctx.Param("id"))
+	if err != nil {
+		return ctx.JSON(http.StatusBadRequest, api.InvalidUUID())
+	}
+	if h.jobs == nil {
+		return ctx.JSON(http.StatusServiceUnavailable, api.NewError(errors.New("effect deliveries are not running (effectors or the worker service are off)")))
+	}
+	reqCtx := ctx.Request().Context()
+	out := &effects.Outcome{}
+	var effect *effectors.Effect
+	err = h.db.WithContext(reqCtx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		effect, err = effects.NewMachine(tx, time.Now(), out).Redeliver(id)
+		return err
+	})
+	switch {
+	case errors.Is(err, effects.ErrEffectNotFound):
+		return ctx.JSON(http.StatusNotFound, api.NotFoundCustomMsg("effect not found"))
+	case errors.Is(err, effects.ErrNotRedeliverable):
+		return ctx.JSON(http.StatusConflict, api.NewError(err))
+	case err != nil:
+		return h.internalError(ctx, "redeliver effect", err)
+	}
+	for _, d := range out.Deliveries {
+		if err := h.jobs.EnqueueEffectDeliver(reqCtx, d.EffectID, d.Generation); err != nil {
+			return h.internalError(ctx, "enqueue redelivery", err)
+		}
+	}
+	subjects, err := h.subjectsByEffect(ctx, []uuid.UUID{id})
+	if err != nil {
+		return h.internalError(ctx, "load effect subjects", err)
+	}
+	return ctx.JSON(http.StatusOK, GenericDataResponse[effectResponse]{Data: renderEffect(*effect, subjects[id])})
 }
