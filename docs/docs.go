@@ -56892,6 +56892,10 @@ const docTemplate = `{
                 "effector-action": {
                     "type": "string"
                 },
+                "max-repeats": {
+                    "description": "MaxRepeats is the rule action's max_repeats: how many ` + "`" + `repeated` + "`" + ` transitions an\nactivation gets before ` + "`" + `finished` + "`" + `. 0 (omitted) means unlimited, or no repeat.",
+                    "type": "integer"
+                },
                 "rule-action-id": {
                     "type": "string"
                 }

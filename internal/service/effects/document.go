@@ -56,6 +56,8 @@ type DocumentInput struct {
 	Rule   effectors.Rule
 	// EffectType is the effector action's effect (its registered `effect`), when known.
 	EffectType string
+	// MaxRepeats is the rule action's max_repeats (0: unlimited).
+	MaxRepeats int
 	// Subjects that have entered the effect.
 	Subjects []SubjectEntry
 	// Entered and Left are the subject IDs that changed with the effect's generation.
@@ -79,6 +81,7 @@ func Document(in DocumentInput) types.Effect {
 			RuleActionID:   e.RuleActionID.String(),
 			EffectorAction: e.EffectorAction,
 			Effect:         in.EffectType,
+			MaxRepeats:     in.MaxRepeats,
 		},
 		Target:     splitTarget(e.TargetIdentity),
 		Exceptions: []types.EffectException{},

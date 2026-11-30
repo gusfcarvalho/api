@@ -164,6 +164,9 @@ type EffectAction struct {
 	RuleActionID   string `json:"rule-action-id"`
 	EffectorAction string `json:"effector-action"`
 	Effect         string `json:"effect"`
+	// MaxRepeats is the rule action's max_repeats: how many `repeated` transitions an
+	// activation gets before `finished`. 0 (omitted) means unlimited, or no repeat.
+	MaxRepeats int `json:"max-repeats,omitempty"`
 }
 
 // EffectTarget is the target identity, split into scheme and value.

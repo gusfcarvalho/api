@@ -70,7 +70,7 @@ func (s *EffectorsPipelineSuite) TestEvidenceToDelivery() {
 
 	workers := river.NewWorkers()
 	pool, _ := newTestRiver(s.T(), s.DB, river.NewWorkers())
-	periodic := registerEffectorWorkers(workers, s.DB, pool, engine, logger)
+	periodic := registerEffectorWorkers(workers, s.DB, pool, engine, newTestDeliverer(s.T(), s.DB, ""), logger)
 	riverCfg := river.Config{
 		Queues:            map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 1}, "scheduler": {MaxWorkers: 1}},
 		Workers:           workers,

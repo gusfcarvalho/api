@@ -3,9 +3,11 @@ package worker
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/compliance-framework/api/internal/config"
+	"github.com/compliance-framework/api/internal/service/effector"
 	"github.com/compliance-framework/api/internal/service/effects"
 	"github.com/compliance-framework/api/internal/service/outbox"
 	"github.com/compliance-framework/api/internal/service/rules"
@@ -221,21 +223,70 @@ func (w *EffectsTickWorker) Work(ctx context.Context, job *river.Job[effects.Tic
 	return w.engine.Tick(ctx, job.Args.EffectID)
 }
 
-// EffectsDeliverWorker delivers one generation of an effect to its agent.
-//
-// TODO(effectors delivery): sign (Standard Webhooks v1a, Ed25519) and POST
-// effects.LoadWebhook(...) to {base_url}/v1/webhook, skip when the effect's generation moved
-// on, snooze while the agent's effector isn't ready, record an EffectDelivery per attempt and
-// retry per the wire interface. Until then deliveries are only logged.
+// EffectsDeliverWorker delivers one generation of an effect to its agent
+// (wire-interface.md "Responses and retries"): skipped once superseded, snoozed while the
+// agent's effector isn't ready, retried with capped exponential backoff on 429, 5xx and
+// timeouts, and given up after 24h (applied status unknown).
 type EffectsDeliverWorker struct {
 	river.WorkerDefaults[effects.DeliverArgs]
-	logger *zap.SugaredLogger
+	deliverer *effector.Deliverer
+}
+
+// Timeout bounds one attempt; the HTTP client has its own (shorter) delivery timeout.
+func (w *EffectsDeliverWorker) Timeout(*river.Job[effects.DeliverArgs]) time.Duration {
+	return time.Minute
+}
+
+// NextRetry is exponential with jitter, capped at effector.MaxRetryDelay.
+func (w *EffectsDeliverWorker) NextRetry(job *river.Job[effects.DeliverArgs]) time.Time {
+	return time.Now().Add(deliveryBackoff(job.Attempt))
 }
 
 // Work implements river.Worker.
-func (w *EffectsDeliverWorker) Work(_ context.Context, job *river.Job[effects.DeliverArgs]) error {
-	w.logger.Infow("Effect delivery is not implemented yet", "effect_id", job.Args.EffectID, "generation", job.Args.Generation)
-	return nil
+func (w *EffectsDeliverWorker) Work(ctx context.Context, job *river.Job[effects.DeliverArgs]) error {
+	out := w.deliverer.Deliver(ctx, job.Args.EffectID, job.Args.Generation, job.Attempt, job.CreatedAt, job.Attempt >= job.MaxAttempts)
+	switch out.Next {
+	case effector.Snooze:
+		return river.JobSnooze(effector.NotReadySnooze)
+	case effector.Retry:
+		return out.Err
+	default:
+		return nil
+	}
+}
+
+// deliveryBackoff is 2^attempt seconds with ±10% jitter, capped at effector.MaxRetryDelay.
+func deliveryBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := effector.MaxRetryDelay
+	if attempt < 12 {
+		d = min(time.Duration(1<<attempt)*time.Second, effector.MaxRetryDelay)
+	}
+	jitter := time.Duration(rand.Int64N(int64(d)/5+1)) - d/10
+	return min(d+jitter, effector.MaxRetryDelay)
+}
+
+// EffectorVerifyWorker sends effector.verify to an agent's base URL until it answers.
+type EffectorVerifyWorker struct {
+	river.WorkerDefaults[effector.VerifyArgs]
+	deliverer *effector.Deliverer
+}
+
+// NextRetry backs off exponentially up to 5 minutes; registrations and heartbeats enqueue
+// verification again while the agent is pending-verify.
+func (w *EffectorVerifyWorker) NextRetry(job *river.Job[effector.VerifyArgs]) time.Time {
+	d := 5 * time.Minute
+	if job.Attempt < 9 {
+		d = min(time.Duration(1<<job.Attempt)*time.Second, d)
+	}
+	return time.Now().Add(d)
+}
+
+// Work implements river.Worker.
+func (w *EffectorVerifyWorker) Work(ctx context.Context, job *river.Job[effector.VerifyArgs]) error {
+	return w.deliverer.Verify(ctx, job.Args.AgentID)
 }
 
 // riverEffectScheduler enqueues the engine's jobs with the River client, once it exists.
@@ -259,12 +310,30 @@ func (s *riverEffectScheduler) EnqueueTick(ctx context.Context, effectID uuid.UU
 	})
 }
 
+// deliverMaxAttempts is above the attempts 24h of capped backoff takes (about 35); the 24h
+// limit is what gives up.
+const deliverMaxAttempts = 50
+
 // EnqueueDeliver enqueues effects.deliver for one generation; one per (effect, generation).
 func (s *riverEffectScheduler) EnqueueDeliver(ctx context.Context, effectID uuid.UUID, generation int64) error {
 	return s.insert(ctx, effects.DeliverArgs{EffectID: effectID, Generation: generation}, &river.InsertOpts{
-		Queue: EffectsQueue, MaxAttempts: 25,
+		Queue: EffectsQueue, MaxAttempts: deliverMaxAttempts,
 		UniqueOpts: river.UniqueOpts{ByArgs: true},
 	})
+}
+
+// EnqueueEffectorVerify enqueues effector.verify for an agent; at most one per agent per
+// minute.
+func (s *riverEffectScheduler) EnqueueEffectorVerify(ctx context.Context, agentID uuid.UUID) error {
+	return s.insert(ctx, effector.VerifyArgs{AgentID: agentID}, &river.InsertOpts{
+		Queue: EffectsQueue, MaxAttempts: 10,
+		UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: time.Minute},
+	})
+}
+
+// EnqueueEffectDeliver is EnqueueDeliver (effector.Jobs).
+func (s *riverEffectScheduler) EnqueueEffectDeliver(ctx context.Context, effectID uuid.UUID, generation int64) error {
+	return s.EnqueueDeliver(ctx, effectID, generation)
 }
 
 // EnqueueBackfill enqueues rules.backfill for a rule or one action.
@@ -291,13 +360,14 @@ func newEffectsEngine(db *gorm.DB, cfg *config.Config, scheduler effects.Schedul
 }
 
 // registerEffectorWorkers adds the rule engine's workers and returns its periodic jobs.
-func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.Pool, engine *effects.Engine, logger *zap.SugaredLogger) []*river.PeriodicJob {
+func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.Pool, engine *effects.Engine, deliverer *effector.Deliverer, logger *zap.SugaredLogger) []*river.PeriodicJob {
 	river.AddWorker(workers, NewDomainEventsDispatchWorker(pool, logger))
 	river.AddWorker(workers, NewDomainEventsPruneWorker(db, logger))
 	river.AddWorker(workers, &RulesEvaluateSubjectWorker{engine: engine})
 	river.AddWorker(workers, &RulesBackfillWorker{engine: engine})
 	river.AddWorker(workers, &EffectsTickWorker{engine: engine})
-	river.AddWorker(workers, &EffectsDeliverWorker{logger: logger})
+	river.AddWorker(workers, &EffectsDeliverWorker{deliverer: deliverer})
+	river.AddWorker(workers, &EffectorVerifyWorker{deliverer: deliverer})
 	return domainEventsPeriodicJobs()
 }
 
@@ -314,4 +384,39 @@ func (s *Service) EffectsEngine() rules.Lifecycle {
 		return nil
 	}
 	return s.effectsEngine
+}
+
+// newDeliverer builds the effect deliverer from config: the signing key and the delivery
+// timeout.
+func newDeliverer(db *gorm.DB, cfg *config.Config, logger *zap.SugaredLogger) (*effector.Deliverer, error) {
+	signer, err := effector.LoadSigner(cfg.Effector)
+	if err != nil {
+		return nil, err
+	}
+	client := effector.NewClient(signer, cfg.Effector.DeliveryTimeout)
+	return effector.NewDeliverer(db, client, cfg.WebBaseURL, logger), nil
+}
+
+// EnqueueEffectorVerify enqueues effector.verify for an agent (effector.Jobs).
+func (s *Service) EnqueueEffectorVerify(ctx context.Context, agentID uuid.UUID) error {
+	if s.effectScheduler == nil || s.effectScheduler.client == nil {
+		return fmt.Errorf("effectors are not running")
+	}
+	return s.effectScheduler.EnqueueEffectorVerify(ctx, agentID)
+}
+
+// EnqueueEffectDeliver enqueues effects.deliver for one generation (effector.Jobs).
+func (s *Service) EnqueueEffectDeliver(ctx context.Context, effectID uuid.UUID, generation int64) error {
+	if s.effectScheduler == nil || s.effectScheduler.client == nil {
+		return fmt.Errorf("effectors are not running")
+	}
+	return s.effectScheduler.EnqueueDeliver(ctx, effectID, generation)
+}
+
+// EffectorJobs returns the service as effector.Jobs when effectors run, else nil.
+func (s *Service) EffectorJobs() effector.Jobs {
+	if s.effectsEngine == nil {
+		return nil
+	}
+	return s
 }

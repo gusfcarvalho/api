@@ -2,6 +2,7 @@ package effects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -313,7 +314,7 @@ func (m *Machine) Settle(e *effectors.Effect, rule *effectors.Rule, action *effe
 	if err := m.tx.Model(&effectors.Effect{}).Where("id = ?", e.ID).Updates(map[string]any{
 		"state": e.State, "generation": e.Generation, "transition": e.Transition,
 		"repeat_count": e.RepeatCount, "active_since": e.ActiveSince, "last_repeat_at": e.LastRepeatAt,
-		"updated_at": m.now,
+		"held": e.Held, "updated_at": m.now,
 	}).Error; err != nil {
 		return fmt.Errorf("save effect: %w", err)
 	}
@@ -332,9 +333,12 @@ func (m *Machine) Settle(e *effectors.Effect, rule *effectors.Rule, action *effe
 }
 
 // bump records a delivered transition: generation + 1, a history row and a delivery job.
+// Every delivered generation is in the agent's held set until the agent reports it final
+// (wire-interface.md "What the agent holds").
 func (m *Machine) bump(e *effectors.Effect, transition string, entered, left []string) error {
 	e.Generation++
 	e.Transition = transition
+	e.Held = true
 	sort.Strings(entered)
 	sort.Strings(left)
 	history := effectors.EffectHistory{
@@ -382,7 +386,7 @@ func (m *Machine) Clear(effectIDs []uuid.UUID, transition string) error {
 		}
 		if err := m.tx.Model(&effectors.Effect{}).Where("id = ?", e.ID).Updates(map[string]any{
 			"state": e.State, "generation": e.Generation, "transition": e.Transition,
-			"repeat_count": 0, "active_since": nil, "last_repeat_at": nil, "updated_at": m.now,
+			"repeat_count": 0, "active_since": nil, "last_repeat_at": nil, "held": e.Held, "updated_at": m.now,
 		}).Error; err != nil {
 			return fmt.Errorf("save effect: %w", err)
 		}
@@ -409,4 +413,32 @@ func compareUUID(a, b uuid.UUID) int {
 		}
 	}
 	return 0
+}
+
+// ErrNotRedeliverable is returned by Redeliver for an effect that isn't active or finished.
+var ErrNotRedeliverable = errors.New("only an active or finished effect can be redelivered")
+
+// Redeliver applies an effect again (an admin's redeliver): a new generation with transition
+// redelivered and the same content, so the agent doesn't drop it as already applied. Only
+// active and finished effects can be redelivered.
+func (m *Machine) Redeliver(effectID uuid.UUID) (*effectors.Effect, error) {
+	e, err := m.LockEffect(effectID)
+	if err != nil {
+		return nil, err
+	}
+	if e == nil {
+		return nil, ErrEffectNotFound
+	}
+	if e.State != effectors.EffectStateActive && e.State != effectors.EffectStateFinished {
+		return nil, ErrNotRedeliverable
+	}
+	if err := m.bump(e, TransitionRedelivered, nil, nil); err != nil {
+		return nil, err
+	}
+	if err := m.tx.Model(&effectors.Effect{}).Where("id = ?", e.ID).Updates(map[string]any{
+		"generation": e.Generation, "transition": e.Transition, "held": e.Held, "updated_at": m.now,
+	}).Error; err != nil {
+		return nil, fmt.Errorf("save effect: %w", err)
+	}
+	return e, nil
 }

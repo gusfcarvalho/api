@@ -45,6 +45,14 @@ func LoadDocumentInput(ctx context.Context, db *gorm.DB, effectID uuid.UUID, web
 		return nil, nil, fmt.Errorf("load rule: %w", err)
 	}
 	in := &DocumentInput{Effect: effect, Rule: rule, WebBaseURL: webBaseURL}
+	var action effectors.RuleAction
+	if err := db.Unscoped().Select("id", "max_repeats").First(&action, "id = ?", effect.RuleActionID).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, fmt.Errorf("load rule action: %w", err)
+		}
+	} else {
+		in.MaxRepeats = action.MaxRepeats
+	}
 
 	registered, err := rules.LookupEffectorAction(ctx, db, effect.AgentID, effect.EffectorAction, 0, time.Now())
 	if err != nil {

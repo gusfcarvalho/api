@@ -62,6 +62,8 @@ type Service struct {
 
 	// effectsEngine evaluates effector rules and drives effects. Nil unless effectors are on.
 	effectsEngine *effects.Engine
+	// effectScheduler enqueues the effect engine's and the effector routes' jobs.
+	effectScheduler *riverEffectScheduler
 }
 
 type riverClientProxy struct {
@@ -368,7 +370,11 @@ func NewServiceWithDigest(
 		if err != nil {
 			return nil, fmt.Errorf("effects engine: %w", err)
 		}
-		periodicJobs = append(periodicJobs, registerEffectorWorkers(workers, db, pgxPool, effectsEngine, logger)...)
+		deliverer, err := newDeliverer(db, digestCfg, logger)
+		if err != nil {
+			return nil, fmt.Errorf("effect deliveries: %w", err)
+		}
+		periodicJobs = append(periodicJobs, registerEffectorWorkers(workers, db, pgxPool, effectsEngine, deliverer, logger)...)
 	}
 
 	// Create River client with pgxv5 driver
@@ -405,6 +411,7 @@ func NewServiceWithDigest(
 		workflowExecutor:    executor,
 		evidenceBatchWorker: evidenceBatchWorker,
 		effectsEngine:       effectsEngine,
+		effectScheduler:     effectScheduler,
 	}
 
 	// Wire the service itself into the notification enqueuer proxy now that it is fully constructed.
