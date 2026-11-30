@@ -281,6 +281,9 @@ func scrubReportText(r *agentconfig.Report) bool {
 		for i := range rc.OverridableConfigFlags {
 			scrub(&rc.OverridableConfigFlags[i])
 		}
+		for i := range rc.OverridableActionConfigFlags {
+			scrub(&rc.OverridableActionConfigFlags[i])
+		}
 	}
 	return scrubbed
 }
@@ -400,6 +403,10 @@ func normalizeReport(r *agentconfig.Report) (scrubbed bool, err error) {
 			rc.OverridableConfigFlags = rc.OverridableConfigFlags[:maxReportRemoteListEntries]
 			r.Truncated = true
 		}
+		if len(rc.OverridableActionConfigFlags) > maxReportRemoteListEntries {
+			rc.OverridableActionConfigFlags = rc.OverridableActionConfigFlags[:maxReportRemoteListEntries]
+			r.Truncated = true
+		}
 	}
 
 	scrubbed = scrubReportText(r)
@@ -428,6 +435,7 @@ func normalizeReport(r *agentconfig.Report) (scrubbed bool, err error) {
 		rc.PollInterval = truncateReportField(r, rc.PollInterval, maxReportRemotePollIntervalLen)
 		rc.TrustedSources = dropLongRemoteEntries(r, rc.TrustedSources)
 		rc.OverridableConfigFlags = dropLongRemoteEntries(r, rc.OverridableConfigFlags)
+		rc.OverridableActionConfigFlags = dropLongRemoteEntries(r, rc.OverridableActionConfigFlags)
 	}
 	r.Hostname = truncateUTF8(strings.TrimSpace(r.Hostname), maxReportHostnameLen)
 	r.AgentVersion = truncateUTF8(strings.TrimSpace(r.AgentVersion), maxReportAgentVersionLen)
