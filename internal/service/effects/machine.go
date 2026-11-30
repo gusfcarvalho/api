@@ -1,0 +1,412 @@
+package effects
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/compliance-framework/api/internal/service/relational/effectors"
+	"github.com/google/uuid"
+	"gorm.io/datatypes"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// Job kinds of the effect engine. Their args are stable: the delivery job's are
+// {effect_id, generation}.
+const (
+	JobKindTick    = "effects.tick"
+	JobKindDeliver = "effects.deliver"
+)
+
+// TickArgs re-runs the state machine for one effect at a scheduled time (a subject's
+// for + delay elapsing, or a repeat).
+type TickArgs struct {
+	EffectID uuid.UUID `json:"effect_id"`
+	At       time.Time `json:"at"`
+}
+
+// Kind implements river.JobArgs.
+func (TickArgs) Kind() string { return JobKindTick }
+
+// DeliverArgs delivers one generation of an effect to its agent.
+type DeliverArgs struct {
+	EffectID   uuid.UUID `json:"effect_id"`
+	Generation int64     `json:"generation"`
+}
+
+// Kind implements river.JobArgs.
+func (DeliverArgs) Kind() string { return JobKindDeliver }
+
+// Scheduler enqueues the engine's jobs. It's called after the transaction that decided them
+// commits.
+type Scheduler interface {
+	EnqueueTick(ctx context.Context, effectID uuid.UUID, at time.Time) error
+	EnqueueDeliver(ctx context.Context, effectID uuid.UUID, generation int64) error
+	EnqueueBackfill(ctx context.Context, ruleID uuid.UUID, actionID *uuid.UUID) error
+}
+
+// Outcome collects the jobs a transaction decided on, to enqueue once it commits.
+type Outcome struct {
+	Ticks      []TickArgs
+	Deliveries []DeliverArgs
+	Backfills  []BackfillRequest
+}
+
+// BackfillRequest asks for a rule (or one action) to be evaluated against every subject.
+type BackfillRequest struct {
+	RuleID   uuid.UUID
+	ActionID *uuid.UUID
+}
+
+func (o *Outcome) tick(effectID uuid.UUID, at time.Time) {
+	o.Ticks = append(o.Ticks, TickArgs{EffectID: effectID, At: at.UTC().Truncate(time.Millisecond)})
+}
+
+func (o *Outcome) deliver(effectID uuid.UUID, generation int64) {
+	o.Deliveries = append(o.Deliveries, DeliverArgs{EffectID: effectID, Generation: generation})
+}
+
+// Flush enqueues everything collected. Ticks are deduplicated per effect (the earliest wins;
+// a tick re-schedules the next one).
+func (o *Outcome) Flush(ctx context.Context, s Scheduler) error {
+	if o == nil || s == nil {
+		return nil
+	}
+	earliest := map[uuid.UUID]time.Time{}
+	for _, t := range o.Ticks {
+		if at, ok := earliest[t.EffectID]; !ok || t.At.Before(at) {
+			earliest[t.EffectID] = t.At
+		}
+	}
+	var errs []error
+	for id, at := range earliest {
+		if err := s.EnqueueTick(ctx, id, at); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, d := range o.Deliveries {
+		if err := s.EnqueueDeliver(ctx, d.EffectID, d.Generation); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, b := range o.Backfills {
+		if err := s.EnqueueBackfill(ctx, b.RuleID, b.ActionID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("enqueue effect jobs: %v", errs)
+	}
+	return nil
+}
+
+// Machine is the effect state machine over one transaction
+// (docs/effectors/triggers.md, "Grouping and deduplication").
+type Machine struct {
+	tx  *gorm.DB
+	now time.Time
+	out *Outcome
+}
+
+// NewMachine runs state transitions in tx at time now, collecting jobs into out.
+func NewMachine(tx *gorm.DB, now time.Time, out *Outcome) *Machine {
+	return &Machine{tx: tx, now: now.UTC(), out: out}
+}
+
+// ReconcileSubject applies one subject's evaluation to one rule action: the targets it
+// resolves to now (none when it doesn't match), and since when it has matched. The subject
+// joins the effect of every target in targets and leaves every other effect of the action.
+func (m *Machine) ReconcileSubject(rule *effectors.Rule, action *effectors.RuleAction, subjectID uuid.UUID, targets []string, matchedSince time.Time) error {
+	// Effects the subject belongs to now.
+	var current []struct {
+		EffectID       uuid.UUID
+		TargetIdentity string
+	}
+	if err := m.tx.Raw(`
+		SELECT es.effect_id, e.target_identity FROM ccf_effect_subjects es
+		JOIN ccf_effects e ON e.id = es.effect_id
+		WHERE e.rule_action_id = ? AND es.subject_id = ?`, action.ID, subjectID).Scan(&current).Error; err != nil {
+		return fmt.Errorf("load subject effects: %w", err)
+	}
+
+	want := map[string]bool{}
+	for _, t := range targets {
+		want[t] = true
+	}
+	if len(targets) > 0 {
+		rows := make([]effectors.Effect, 0, len(targets))
+		for _, t := range targets {
+			rows = append(rows, effectors.Effect{
+				ID: uuid.New(), RuleID: rule.ID, RuleActionID: action.ID, AgentID: action.AgentID,
+				EffectorAction: action.EffectorAction, TargetIdentity: t, State: effectors.EffectStateInactive,
+			})
+		}
+		if err := m.tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
+			return fmt.Errorf("create effects: %w", err)
+		}
+	}
+
+	ids := map[uuid.UUID]struct{}{}
+	for _, c := range current {
+		ids[c.EffectID] = struct{}{}
+	}
+	var wanted []uuid.UUID
+	if len(targets) > 0 {
+		if err := m.tx.Model(&effectors.Effect{}).
+			Where("rule_action_id = ? AND agent_id = ? AND effector_action = ? AND target_identity IN ?", action.ID, action.AgentID, action.EffectorAction, targets).
+			Pluck("id", &wanted).Error; err != nil {
+			return fmt.Errorf("find effects: %w", err)
+		}
+	}
+	for _, id := range wanted {
+		ids[id] = struct{}{}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	effects, err := m.lockEffects(keys(ids))
+	if err != nil {
+		return err
+	}
+	for i := range effects {
+		e := &effects[i]
+		var left []string
+		belongs := want[e.TargetIdentity] && e.AgentID == action.AgentID && e.EffectorAction == action.EffectorAction
+		if belongs {
+			row := effectors.EffectSubject{EffectID: e.ID, SubjectID: subjectID, MatchedSince: matchedSince.UTC()}
+			if err := m.tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+				return fmt.Errorf("add effect subject: %w", err)
+			}
+		} else {
+			var removed []effectors.EffectSubject
+			if err := m.tx.Clauses(clause.Returning{}).
+				Where("effect_id = ? AND subject_id = ?", e.ID, subjectID).
+				Delete(&removed).Error; err != nil {
+				return fmt.Errorf("remove effect subject: %w", err)
+			}
+			for _, r := range removed {
+				if r.EnteredAt != nil {
+					left = append(left, r.SubjectID.String())
+				}
+			}
+		}
+		if err := m.Settle(e, rule, action, left); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Machine) lockEffects(ids []uuid.UUID) ([]effectors.Effect, error) {
+	var effects []effectors.Effect
+	if err := m.tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id IN ?", ids).Order("id").Find(&effects).Error; err != nil {
+		return nil, fmt.Errorf("lock effects: %w", err)
+	}
+	return effects, nil
+}
+
+// LockEffect loads one effect FOR UPDATE, or nil when it doesn't exist.
+func (m *Machine) LockEffect(id uuid.UUID) (*effectors.Effect, error) {
+	effects, err := m.lockEffects([]uuid.UUID{id})
+	if err != nil || len(effects) == 0 {
+		return nil, err
+	}
+	return &effects[0], nil
+}
+
+// Settle runs the state machine for a locked effect: subjects whose for + delay elapsed
+// enter, and the effect activates, updates, repeats, finishes or clears accordingly. left are
+// subjects that had entered and just left. Each delivered transition bumps the generation,
+// records history and enqueues a delivery; the next due time is scheduled as a tick.
+func (m *Machine) Settle(e *effectors.Effect, rule *effectors.Rule, action *effectors.RuleAction, left []string) error {
+	var subjects []effectors.EffectSubject
+	if err := m.tx.Where("effect_id = ?", e.ID).Order("subject_id").Find(&subjects).Error; err != nil {
+		return fmt.Errorf("load effect subjects: %w", err)
+	}
+
+	entryDelay := time.Duration(rule.ForSeconds+action.DelaySeconds) * time.Second
+	var entered []string
+	var nextEntry *time.Time
+	enteredCount := 0
+	for i := range subjects {
+		s := &subjects[i]
+		if s.EnteredAt != nil {
+			enteredCount++
+			continue
+		}
+		due := s.MatchedSince.Add(entryDelay)
+		if !m.now.Before(due) {
+			now := m.now
+			s.EnteredAt = &now
+			if err := m.tx.Model(&effectors.EffectSubject{}).
+				Where("effect_id = ? AND subject_id = ?", s.EffectID, s.SubjectID).
+				Update("entered_at", now).Error; err != nil {
+				return fmt.Errorf("enter subject: %w", err)
+			}
+			entered = append(entered, s.SubjectID.String())
+			enteredCount++
+			continue
+		}
+		if nextEntry == nil || due.Before(*nextEntry) {
+			d := due
+			nextEntry = &d
+		}
+	}
+
+	transition := ""
+	prev := e.State
+	repeat := time.Duration(action.RepeatSeconds) * time.Second
+	switch {
+	case enteredCount == 0:
+		if prev == effectors.EffectStateActive || prev == effectors.EffectStateFinished {
+			transition = TransitionCleared
+			e.State = effectors.EffectStateInactive
+			e.ActiveSince, e.LastRepeatAt, e.RepeatCount = nil, nil, 0
+		} else if len(subjects) > 0 {
+			e.State = effectors.EffectStatePending
+		} else {
+			e.State = effectors.EffectStateInactive
+		}
+	case prev == effectors.EffectStateInactive || prev == effectors.EffectStatePending:
+		transition = TransitionActivated
+		e.State = effectors.EffectStateActive
+		now := m.now
+		e.ActiveSince, e.LastRepeatAt, e.RepeatCount = &now, &now, 0
+	case prev == effectors.EffectStateFinished:
+		if len(entered) > 0 {
+			// A new subject entered a finished effect: it acts again, repeats counted afresh.
+			transition = TransitionActivated
+			e.State = effectors.EffectStateActive
+			now := m.now
+			e.LastRepeatAt, e.RepeatCount = &now, 0
+		}
+	case prev == effectors.EffectStateActive:
+		switch {
+		case len(entered) > 0 || len(left) > 0:
+			transition = TransitionUpdated
+			if len(entered) > 0 {
+				now := m.now
+				e.LastRepeatAt, e.RepeatCount = &now, 0
+			}
+		case repeat > 0 && e.LastRepeatAt != nil && !m.now.Before(e.LastRepeatAt.Add(repeat)):
+			now := m.now
+			if action.MaxRepeats > 0 && e.RepeatCount >= action.MaxRepeats {
+				transition = TransitionFinished
+				e.State = effectors.EffectStateFinished
+			} else {
+				transition = TransitionRepeated
+				e.RepeatCount++
+			}
+			e.LastRepeatAt = &now
+		}
+	}
+
+	if transition != "" {
+		if err := m.bump(e, transition, entered, left); err != nil {
+			return err
+		}
+	}
+	if err := m.tx.Model(&effectors.Effect{}).Where("id = ?", e.ID).Updates(map[string]any{
+		"state": e.State, "generation": e.Generation, "transition": e.Transition,
+		"repeat_count": e.RepeatCount, "active_since": e.ActiveSince, "last_repeat_at": e.LastRepeatAt,
+		"updated_at": m.now,
+	}).Error; err != nil {
+		return fmt.Errorf("save effect: %w", err)
+	}
+
+	next := nextEntry
+	if e.State == effectors.EffectStateActive && repeat > 0 && e.LastRepeatAt != nil {
+		r := e.LastRepeatAt.Add(repeat)
+		if next == nil || r.Before(*next) {
+			next = &r
+		}
+	}
+	if next != nil {
+		m.out.tick(e.ID, *next)
+	}
+	return nil
+}
+
+// bump records a delivered transition: generation + 1, a history row and a delivery job.
+func (m *Machine) bump(e *effectors.Effect, transition string, entered, left []string) error {
+	e.Generation++
+	e.Transition = transition
+	sort.Strings(entered)
+	sort.Strings(left)
+	history := effectors.EffectHistory{
+		EffectID: e.ID, Generation: e.Generation, Transition: transition, State: e.State,
+		Entered: datatypes.NewJSONSlice(nonNil(entered)), Left: datatypes.NewJSONSlice(nonNil(left)),
+		RepeatCount: e.RepeatCount, At: m.now,
+	}
+	if err := m.tx.Create(&history).Error; err != nil {
+		return fmt.Errorf("record effect history: %w", err)
+	}
+	m.out.deliver(e.ID, e.Generation)
+	return nil
+}
+
+// Clear takes effects out of play: every subject is dropped, a delivered effect (active or
+// finished) gets transition (disabled or removed) and turns inactive, and a pending one
+// turns inactive silently.
+func (m *Machine) Clear(effectIDs []uuid.UUID, transition string) error {
+	if len(effectIDs) == 0 {
+		return nil
+	}
+	effects, err := m.lockEffects(effectIDs)
+	if err != nil {
+		return err
+	}
+	for i := range effects {
+		e := &effects[i]
+		var removed []effectors.EffectSubject
+		if err := m.tx.Clauses(clause.Returning{}).Where("effect_id = ?", e.ID).Delete(&removed).Error; err != nil {
+			return fmt.Errorf("drop effect subjects: %w", err)
+		}
+		var left []string
+		for _, r := range removed {
+			if r.EnteredAt != nil {
+				left = append(left, r.SubjectID.String())
+			}
+		}
+		delivered := e.State == effectors.EffectStateActive || e.State == effectors.EffectStateFinished
+		e.State = effectors.EffectStateInactive
+		e.ActiveSince, e.LastRepeatAt, e.RepeatCount = nil, nil, 0
+		if delivered {
+			if err := m.bump(e, transition, nil, left); err != nil {
+				return err
+			}
+		}
+		if err := m.tx.Model(&effectors.Effect{}).Where("id = ?", e.ID).Updates(map[string]any{
+			"state": e.State, "generation": e.Generation, "transition": e.Transition,
+			"repeat_count": 0, "active_since": nil, "last_repeat_at": nil, "updated_at": m.now,
+		}).Error; err != nil {
+			return fmt.Errorf("save effect: %w", err)
+		}
+	}
+	return nil
+}
+
+func keys(m map[uuid.UUID]struct{}) []uuid.UUID {
+	out := make([]uuid.UUID, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.SortFunc(out, func(a, b uuid.UUID) int { return compareUUID(a, b) })
+	return out
+}
+
+func compareUUID(a, b uuid.UUID) int {
+	for i := range a {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}

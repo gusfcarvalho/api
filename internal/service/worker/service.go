@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/compliance-framework/api/internal/config"
+	"github.com/compliance-framework/api/internal/service/effects"
 	"github.com/compliance-framework/api/internal/service/email"
 	"github.com/compliance-framework/api/internal/service/llm"
 	"github.com/compliance-framework/api/internal/service/notification"
@@ -58,6 +59,9 @@ type Service struct {
 	// evidenceBatchWorker processes evidence batch chunks once the API registers its
 	// processor (SetEvidenceBatchProcessor). Nil when the worker service is disabled.
 	evidenceBatchWorker *EvidenceBatchWorker
+
+	// effectsEngine evaluates effector rules and drives effects. Nil unless effectors are on.
+	effectsEngine *effects.Engine
 }
 
 type riverClientProxy struct {
@@ -357,8 +361,14 @@ func NewServiceWithDigest(
 	periodicJobs = append(periodicJobs, NewEvidenceBatchPrunePeriodicJob(evidenceBatchPruneSchedule, logger))
 	periodicJobs = append(periodicJobs, NewSSPScopeAutoFiltersPeriodicJob(sspScopeAutoFiltersSchedule(digestCfg), logger))
 	periodicJobs = append(periodicJobs, NewSSPTemplateDiscoveryPeriodicJob(sspTemplateDiscoverySchedule(digestCfg), logger))
+	var effectsEngine *effects.Engine
+	effectScheduler := &riverEffectScheduler{}
 	if effectorsEnabled(digestCfg) {
-		periodicJobs = append(periodicJobs, registerEffectorWorkers(workers, db, pgxPool, logger)...)
+		effectsEngine, err = newEffectsEngine(db, digestCfg, effectScheduler, logger)
+		if err != nil {
+			return nil, fmt.Errorf("effects engine: %w", err)
+		}
+		periodicJobs = append(periodicJobs, registerEffectorWorkers(workers, db, pgxPool, effectsEngine, logger)...)
 	}
 
 	// Create River client with pgxv5 driver
@@ -375,6 +385,7 @@ func NewServiceWithDigest(
 
 	// Update proxy with actual client
 	clientProxy.client = client
+	effectScheduler.client = client
 
 	service := &Service{
 		client:     client,
@@ -393,6 +404,7 @@ func NewServiceWithDigest(
 
 		workflowExecutor:    executor,
 		evidenceBatchWorker: evidenceBatchWorker,
+		effectsEngine:       effectsEngine,
 	}
 
 	// Wire the service itself into the notification enqueuer proxy now that it is fully constructed.

@@ -267,6 +267,12 @@ func RegisterHandlers(server *api.Server, logger *zap.SugaredLogger, db *gorm.DB
 	rulesGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
 	rulesHandler.Register(rulesGroup, ruleGuard)
 
+	effectsHandler := NewEffectsHandler(logger, db, config)
+	effectsHandler.RegisterRuleEffects(rulesGroup, ruleGuard)
+	effectsGroup := server.API().Group("/effects")
+	effectsGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
+	effectsHandler.Register(effectsGroup, ruleGuard)
+
 	effectorActionsGroup := server.API().Group("/effector-actions")
 	effectorActionsGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
 	NewEffectorActionsHandler(logger, db, config).Register(effectorActionsGroup, ruleGuard)

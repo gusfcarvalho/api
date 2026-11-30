@@ -200,6 +200,7 @@ func RunServer(cmd *cobra.Command, args []string) {
 		EvidenceBatchQueue:         workerService,
 		SSPTemplateRunEnqueuer:     workerService,
 		PEP:                        authzPEP,
+		RulesLifecycle:             workerService.EffectsEngine(),
 	}
 
 	handler.RegisterHandlers(server, sugar, db, cfg, services)

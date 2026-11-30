@@ -557,3 +557,55 @@ func (suite *RulesApiIntegrationSuite) TestEffectorActions() {
 	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &resp))
 	suite.Empty(resp.Data)
 }
+
+func (suite *RulesApiIntegrationSuite) TestEffectRoutes() {
+	rule := suite.createRule()
+	now := time.Now().UTC().Truncate(time.Second)
+	stream := suite.seedEvidence("UALICE", "not-satisfied")
+	effect := effectors.Effect{
+		RuleID: rule.ID, RuleActionID: rule.Actions[0].ID, AgentID: *suite.agent.ID, EffectorAction: "notify-owner",
+		TargetIdentity: "slack-user:UALICE", State: effectors.EffectStateActive, Generation: 1,
+		Transition: "activated", ActiveSince: &now,
+	}
+	suite.Require().NoError(suite.DB.Create(&effect).Error)
+	suite.Require().NoError(suite.DB.Create(&effectors.RuleSubjectMatch{RuleID: rule.ID, SubjectID: stream, MatchedSince: now, Document: datatypes.JSON(`{"id":"x","title":"check UALICE","status":"not-satisfied"}`)}).Error)
+	suite.Require().NoError(suite.DB.Create(&effectors.EffectSubject{EffectID: effect.ID, SubjectID: stream, MatchedSince: now, EnteredAt: &now}).Error)
+	suite.Require().NoError(suite.DB.Create(&effectors.EffectHistory{
+		EffectID: effect.ID, Generation: 1, Transition: "activated", State: "active",
+		Entered: datatypes.NewJSONSlice([]string{stream.String()}), Left: datatypes.NewJSONSlice([]string{}), At: now,
+	}).Error)
+
+	rec := suite.do("GET", "/api/rules/"+rule.ID.String()+"/effects", nil)
+	suite.Require().Equal(200, rec.Code, rec.Body.String())
+	var list GenericDataListResponse[effectResponse]
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &list))
+	suite.Require().Len(list.Data, 1)
+	suite.Equal("active", list.Data[0].State)
+	suite.Require().Len(list.Data[0].Subjects, 1)
+	suite.Equal(stream, list.Data[0].Subjects[0].ID)
+
+	rec = suite.do("GET", "/api/rules/"+rule.ID.String()+"/effects?state=inactive", nil)
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &list))
+	suite.Empty(list.Data)
+
+	rec = suite.do("GET", "/api/effects/"+effect.ID.String(), nil)
+	suite.Require().Equal(200, rec.Code, rec.Body.String())
+	got := decodeData[effectResponse](suite, rec)
+	suite.Require().NotNil(got.Document)
+	suite.Equal(types.EffectEventApply, got.Document.Type)
+	suite.Equal("notify", got.Document.Effect.Action.Effect)
+	suite.Equal("check UALICE", got.Document.Effect.Trigger.Subjects[0].Title)
+	suite.Equal([]string{stream.String()}, got.Document.Effect.Trigger.Changes.Entered)
+
+	rec = suite.do("GET", "/api/effects/"+effect.ID.String()+"/history", nil)
+	suite.Require().Equal(200, rec.Code)
+	var history GenericDataListResponse[effectHistoryResponse]
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &history))
+	suite.Require().Len(history.Data, 1)
+	suite.Equal("activated", history.Data[0].Transition)
+
+	rec = suite.do("GET", "/api/effects/"+effect.ID.String()+"/deliveries", nil)
+	suite.Require().Equal(200, rec.Code)
+	suite.Equal(404, suite.do("GET", "/api/effects/"+uuid.NewString(), nil).Code)
+	suite.Equal(400, suite.do("GET", "/api/effects/nope", nil).Code)
+}

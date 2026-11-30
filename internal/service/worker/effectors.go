@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/compliance-framework/api/internal/config"
+	"github.com/compliance-framework/api/internal/service/effects"
 	"github.com/compliance-framework/api/internal/service/outbox"
 	"github.com/compliance-framework/api/internal/service/rules"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -184,13 +186,90 @@ func domainEventsPeriodicJobs() []*river.PeriodicJob {
 // RulesEvaluateSubjectWorker evaluates a source's enabled rules against one subject.
 type RulesEvaluateSubjectWorker struct {
 	river.WorkerDefaults[rules.EvaluateSubjectArgs]
+	engine *effects.Engine
+}
+
+// Work implements river.Worker.
+func (w *RulesEvaluateSubjectWorker) Work(ctx context.Context, job *river.Job[rules.EvaluateSubjectArgs]) error {
+	return w.engine.EvaluateSubject(ctx, job.Args.Source, job.Args.SubjectID)
+}
+
+// RulesBackfillWorker evaluates a rule, or one of its actions, against every subject.
+type RulesBackfillWorker struct {
+	river.WorkerDefaults[rules.BackfillArgs]
+	engine *effects.Engine
+}
+
+// Timeout bounds one backfill.
+func (w *RulesBackfillWorker) Timeout(*river.Job[rules.BackfillArgs]) time.Duration {
+	return 30 * time.Minute
+}
+
+// Work implements river.Worker.
+func (w *RulesBackfillWorker) Work(ctx context.Context, job *river.Job[rules.BackfillArgs]) error {
+	return w.engine.Backfill(ctx, job.Args.RuleID, job.Args.RuleActionID)
+}
+
+// EffectsTickWorker re-runs the state machine for one effect at its scheduled time.
+type EffectsTickWorker struct {
+	river.WorkerDefaults[effects.TickArgs]
+	engine *effects.Engine
+}
+
+// Work implements river.Worker.
+func (w *EffectsTickWorker) Work(ctx context.Context, job *river.Job[effects.TickArgs]) error {
+	return w.engine.Tick(ctx, job.Args.EffectID)
+}
+
+// EffectsDeliverWorker delivers one generation of an effect to its agent.
+//
+// TODO(effectors delivery): sign (Standard Webhooks v1a, Ed25519) and POST
+// effects.LoadWebhook(...) to {base_url}/v1/webhook, skip when the effect's generation moved
+// on, snooze while the agent's effector isn't ready, record an EffectDelivery per attempt and
+// retry per the wire interface. Until then deliveries are only logged.
+type EffectsDeliverWorker struct {
+	river.WorkerDefaults[effects.DeliverArgs]
 	logger *zap.SugaredLogger
 }
 
-// Work implements river.Worker. Rule evaluation comes with the effect state machine.
-func (w *RulesEvaluateSubjectWorker) Work(_ context.Context, job *river.Job[rules.EvaluateSubjectArgs]) error {
-	w.logger.Debugw("Rule evaluation is not implemented yet", "source", job.Args.Source, "subject_id", job.Args.SubjectID)
+// Work implements river.Worker.
+func (w *EffectsDeliverWorker) Work(_ context.Context, job *river.Job[effects.DeliverArgs]) error {
+	w.logger.Infow("Effect delivery is not implemented yet", "effect_id", job.Args.EffectID, "generation", job.Args.Generation)
 	return nil
+}
+
+// riverEffectScheduler enqueues the engine's jobs with the River client, once it exists.
+type riverEffectScheduler struct {
+	client *river.Client[pgx.Tx]
+}
+
+func (s *riverEffectScheduler) insert(ctx context.Context, args river.JobArgs, opts *river.InsertOpts) error {
+	if s.client == nil {
+		return fmt.Errorf("river client not initialized")
+	}
+	_, err := s.client.Insert(ctx, args, opts)
+	return err
+}
+
+// EnqueueTick schedules effects.tick at `at`; one per (effect, time).
+func (s *riverEffectScheduler) EnqueueTick(ctx context.Context, effectID uuid.UUID, at time.Time) error {
+	return s.insert(ctx, effects.TickArgs{EffectID: effectID, At: at}, &river.InsertOpts{
+		Queue: EffectsQueue, MaxAttempts: 10, ScheduledAt: at,
+		UniqueOpts: river.UniqueOpts{ByArgs: true},
+	})
+}
+
+// EnqueueDeliver enqueues effects.deliver for one generation; one per (effect, generation).
+func (s *riverEffectScheduler) EnqueueDeliver(ctx context.Context, effectID uuid.UUID, generation int64) error {
+	return s.insert(ctx, effects.DeliverArgs{EffectID: effectID, Generation: generation}, &river.InsertOpts{
+		Queue: EffectsQueue, MaxAttempts: 25,
+		UniqueOpts: river.UniqueOpts{ByArgs: true},
+	})
+}
+
+// EnqueueBackfill enqueues rules.backfill for a rule or one action.
+func (s *riverEffectScheduler) EnqueueBackfill(ctx context.Context, ruleID uuid.UUID, actionID *uuid.UUID) error {
+	return s.insert(ctx, rules.BackfillArgs{RuleID: ruleID, RuleActionID: actionID}, &river.InsertOpts{Queue: RulesQueue, MaxAttempts: 5})
 }
 
 // effectorsEnabled reports whether the rule engine runs: effectors are on (a signing key).
@@ -198,11 +277,27 @@ func effectorsEnabled(cfg *config.Config) bool {
 	return cfg != nil && cfg.Effector.Enabled()
 }
 
+// newEffectsEngine builds the effect engine from config.
+func newEffectsEngine(db *gorm.DB, cfg *config.Config, scheduler effects.Scheduler, logger *zap.SugaredLogger) (*effects.Engine, error) {
+	env, err := rules.NewEvidenceEnv(cfg.Effector.CostLimit())
+	if err != nil {
+		return nil, err
+	}
+	staleAfter := config.DefaultAgentsConfig().InstanceStaleAfter
+	if cfg.Agents != nil && cfg.Agents.InstanceStaleAfter > 0 {
+		staleAfter = cfg.Agents.InstanceStaleAfter
+	}
+	return effects.NewEngine(db, env, scheduler, staleAfter, logger), nil
+}
+
 // registerEffectorWorkers adds the rule engine's workers and returns its periodic jobs.
-func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.Pool, logger *zap.SugaredLogger) []*river.PeriodicJob {
+func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.Pool, engine *effects.Engine, logger *zap.SugaredLogger) []*river.PeriodicJob {
 	river.AddWorker(workers, NewDomainEventsDispatchWorker(pool, logger))
 	river.AddWorker(workers, NewDomainEventsPruneWorker(db, logger))
-	river.AddWorker(workers, &RulesEvaluateSubjectWorker{logger: logger})
+	river.AddWorker(workers, &RulesEvaluateSubjectWorker{engine: engine})
+	river.AddWorker(workers, &RulesBackfillWorker{engine: engine})
+	river.AddWorker(workers, &EffectsTickWorker{engine: engine})
+	river.AddWorker(workers, &EffectsDeliverWorker{logger: logger})
 	return domainEventsPeriodicJobs()
 }
 
@@ -210,4 +305,13 @@ func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.
 func addEffectorQueues(riverConfig *river.Config) {
 	riverConfig.Queues[RulesQueue] = river.QueueConfig{MaxWorkers: 5}
 	riverConfig.Queues[EffectsQueue] = river.QueueConfig{MaxWorkers: 10}
+}
+
+// EffectsEngine is the rule lifecycle the API applies rule changes through, or nil when
+// effectors (or the worker service) are off.
+func (s *Service) EffectsEngine() rules.Lifecycle {
+	if s.effectsEngine == nil {
+		return nil
+	}
+	return s.effectsEngine
 }
