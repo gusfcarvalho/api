@@ -357,9 +357,15 @@ func NewServiceWithDigest(
 	periodicJobs = append(periodicJobs, NewEvidenceBatchPrunePeriodicJob(evidenceBatchPruneSchedule, logger))
 	periodicJobs = append(periodicJobs, NewSSPScopeAutoFiltersPeriodicJob(sspScopeAutoFiltersSchedule(digestCfg), logger))
 	periodicJobs = append(periodicJobs, NewSSPTemplateDiscoveryPeriodicJob(sspTemplateDiscoverySchedule(digestCfg), logger))
+	if effectorsEnabled(digestCfg) {
+		periodicJobs = append(periodicJobs, registerEffectorWorkers(workers, db, pgxPool, logger)...)
+	}
 
 	// Create River client with pgxv5 driver
 	riverConfig := buildRiverConfig(cfg, workers, periodicJobs, aiConfigFromConfig(digestCfg), evidenceBatchConfigFromConfig(digestCfg))
+	if effectorsEnabled(digestCfg) {
+		addEffectorQueues(&riverConfig)
+	}
 
 	// Create the client
 	client, err := river.NewClient(riverpgxv5.New(pgxPool), &riverConfig)
