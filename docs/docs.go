@@ -32949,6 +32949,43 @@ const docTemplate = `{
                 ]
             }
         },
+        "/rules/sources": {
+            "get": {
+                "description": "The trigger catalogue: per source, the CEL declarations of its subject (types and fields with descriptions), the variables and functions expressions can use, and the rule kinds it supports.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Rules"
+                ],
+                "summary": "List rule sources",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handler.GenericDataListResponse-rules_Source"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.Error"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.Error"
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "OAuth2Password": []
+                    }
+                ]
+            }
+        },
         "/subjects": {
             "get": {
                 "description": "Lists the entities evidence can name as its subject: defined components, SSP system components, parties and users. Used to pick and filter evidence subjects.",
@@ -38607,6 +38644,19 @@ const docTemplate = `{
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/relational.User"
+                    }
+                },
+                "meta": {}
+            }
+        },
+        "handler.GenericDataListResponse-rules_Source": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "description": "Items from the list response",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rules.Source"
                     }
                 },
                 "meta": {}
@@ -53079,6 +53129,109 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "subjectId": {
+                    "type": "string"
+                }
+            }
+        },
+        "rules.Field": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "optional": {
+                    "type": "boolean"
+                },
+                "type": {
+                    "type": "string"
+                }
+            }
+        },
+        "rules.Function": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "signature": {
+                    "type": "string"
+                }
+            }
+        },
+        "rules.Source": {
+            "type": "object",
+            "properties": {
+                "authz-resource": {
+                    "description": "AuthzResource is the resource a user needs type-level read on to save a rule over it.",
+                    "type": "string"
+                },
+                "description": {
+                    "type": "string"
+                },
+                "events": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rules.TypeDecl"
+                    }
+                },
+                "extensions": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "functions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rules.Function"
+                    }
+                },
+                "kinds": {
+                    "description": "Kinds are the rule kinds the source supports (state, event).",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "name": {
+                    "type": "string"
+                },
+                "subject": {
+                    "type": "string"
+                },
+                "types": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rules.TypeDecl"
+                    }
+                },
+                "variables": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rules.Field"
+                    }
+                }
+            }
+        },
+        "rules.TypeDecl": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "fields": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rules.Field"
+                    }
+                },
+                "name": {
                     "type": "string"
                 }
             }

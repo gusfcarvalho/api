@@ -253,6 +253,15 @@ func RegisterHandlers(server *api.Server, logger *zap.SugaredLogger, db *gorm.DB
 	agentSubjectTemplateGroup := server.API().Group("/agent/subject-templates")
 	subjectTemplateHandler.RegisterAgent(agentSubjectTemplateGroup, agentIngestMiddleware, pep.For(authz.ResourceSubjectTemplate).Update())
 
+	// Effector rules: rule:read/create/update/delete, user sessions only.
+	rulesHandler, err := NewRulesHandler(logger, db, config)
+	if err != nil {
+		logger.Fatalw("Failed to build the rules CEL environment", "error", err)
+	}
+	rulesGroup := server.API().Group("/rules")
+	rulesGroup.Use(middleware.JWTMiddleware(config.JWTPublicKey))
+	rulesHandler.Register(rulesGroup, pep.For(authz.ResourceRule))
+
 	// Agent routes are guarded per route (R40): list/get need agent:read, writes and keys stay
 	// admin:manage. The builtin PDP still requires the admin check for users on agent:*.
 	agentHandler := NewAgentHandler(logger, db)
