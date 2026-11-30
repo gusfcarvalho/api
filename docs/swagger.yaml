@@ -322,6 +322,40 @@ definitions:
       status:
         type: string
     type: object
+  github_com_compliance-framework_api_sdk_types.Effect:
+    properties:
+      action:
+        $ref: '#/definitions/types.EffectAction'
+      active-since:
+        type: string
+      applied:
+        $ref: '#/definitions/types.EffectApplied'
+      exceptions:
+        items:
+          $ref: '#/definitions/types.EffectException'
+        type: array
+      generation:
+        type: integer
+      id:
+        type: string
+      links:
+        additionalProperties:
+          type: string
+        description: 'e.g. {"ui": "https://…"}'
+        type: object
+      repeat-count:
+        type: integer
+      rule:
+        $ref: '#/definitions/types.EffectRule'
+      state:
+        type: string
+      target:
+        $ref: '#/definitions/types.EffectTarget'
+      transition:
+        type: string
+      trigger:
+        $ref: '#/definitions/types.EffectTrigger'
+    type: object
   gorm.DeletedAt:
     properties:
       time:
@@ -1006,6 +1040,15 @@ definitions:
         type: array
       meta: {}
     type: object
+  handler.GenericDataListResponse-handler_effectorActionResponse:
+    properties:
+      data:
+        description: Items from the list response
+        items:
+          $ref: '#/definitions/handler.effectorActionResponse'
+        type: array
+      meta: {}
+    type: object
   handler.GenericDataListResponse-handler_groupMemberResponse:
     properties:
       data:
@@ -1057,6 +1100,15 @@ definitions:
         description: Items from the list response
         items:
           $ref: '#/definitions/handler.riskScoreTimeseriesResponse'
+        type: array
+      meta: {}
+    type: object
+  handler.GenericDataListResponse-handler_ruleResponse:
+    properties:
+      data:
+        description: Items from the list response
+        items:
+          $ref: '#/definitions/handler.ruleResponse'
         type: array
       meta: {}
     type: object
@@ -1845,6 +1897,27 @@ definitions:
       data:
         allOf:
         - $ref: '#/definitions/handler.riskResponse'
+        description: Wrapped response data
+    type: object
+  handler.GenericDataResponse-handler_ruleActionResponse:
+    properties:
+      data:
+        allOf:
+        - $ref: '#/definitions/handler.ruleActionResponse'
+        description: Wrapped response data
+    type: object
+  handler.GenericDataResponse-handler_rulePreviewResponse:
+    properties:
+      data:
+        allOf:
+        - $ref: '#/definitions/handler.rulePreviewResponse'
+        description: Wrapped response data
+    type: object
+  handler.GenericDataResponse-handler_ruleResponse:
+    properties:
+      data:
+        allOf:
+        - $ref: '#/definitions/handler.ruleResponse'
         description: Wrapped response data
     type: object
   handler.GenericDataResponse-handler_testNotificationResponse:
@@ -3489,6 +3562,48 @@ definitions:
         description: the granting group's name, when inherited
         type: string
     type: object
+  handler.effectorActionResponse:
+    properties:
+      agent:
+        type: string
+      agent-name:
+        type: string
+      description:
+        type: string
+      effect:
+        type: string
+      fresh:
+        description: 'Fresh: an instance seen within the stale-after window registers
+          it.'
+        type: boolean
+      instances:
+        description: Instances is how many registered instances carry it.
+        type: integer
+      name:
+        type: string
+      observations:
+        items:
+          $ref: '#/definitions/types.EffectorObservationType'
+        type: array
+      on-clear:
+        type: string
+      plugin:
+        type: string
+      publish-targets:
+        type: boolean
+      rule-kinds:
+        items:
+          type: string
+        type: array
+      supports-exceptions:
+        type: boolean
+      target-schemes:
+        items:
+          $ref: '#/definitions/types.EffectorTargetScheme'
+        type: array
+      targets:
+        $ref: '#/definitions/types.EffectorActionTargets'
+    type: object
   handler.evidenceConfigResponse:
     properties:
       manual-subject-required:
@@ -3698,6 +3813,85 @@ definitions:
         type: string
       updatedAt:
         type: string
+    type: object
+  handler.previewAction:
+    properties:
+      cost:
+        $ref: '#/definitions/handler.previewCost'
+      effector:
+        $ref: '#/definitions/handler.ruleActionEffector'
+      effector-status:
+        description: 'EffectorStatus is the agent''s webhook status: not-set, pending-verify,
+          ready, failing.'
+        type: string
+      index:
+        type: integer
+      no-target:
+        description: NoTarget counts matching subjects whose target expression returned
+          nothing.
+        type: integer
+      status:
+        description: 'Status is the rule action''s status: ok, or degraded when no
+          fresh instance registers it.'
+        type: string
+      targets:
+        items:
+          $ref: '#/definitions/handler.previewTarget'
+        type: array
+      targets-truncated:
+        description: 'TargetsTruncated: more targets than listed.'
+        type: boolean
+    type: object
+  handler.previewCost:
+    properties:
+      max:
+        type: integer
+      min:
+        type: integer
+    type: object
+  handler.previewError:
+    properties:
+      action-index:
+        description: ActionIndex is the action whose target failed; absent for when.
+        type: integer
+      error:
+        type: string
+      expression:
+        type: string
+      subject-id:
+        type: string
+    type: object
+  handler.previewSubject:
+    properties:
+      document:
+        type: object
+      id:
+        type: string
+      title:
+        type: string
+    type: object
+  handler.previewTarget:
+    properties:
+      allowed:
+        description: Allowed is false when the effector action's schemes or targets
+          reject the identity.
+        type: boolean
+      effect:
+        allOf:
+        - $ref: '#/definitions/github_com_compliance-framework_api_sdk_types.Effect'
+        description: |-
+          Effect is the effect document the effector would get when it activates (subjects
+          entering now, ignoring for and delay; at most 20 subjects).
+      error:
+        type: string
+      identity:
+        type: string
+      subjects:
+        description: Subjects are the matching subjects (IDs) that resolve to this
+          target.
+        items:
+          type: string
+        type: array
     type: object
   handler.promoteToPoamRequest:
     properties:
@@ -3926,6 +4120,191 @@ definitions:
         type: integer
       open-residual-score:
         type: integer
+    type: object
+  handler.ruleActionEffector:
+    properties:
+      action:
+        type: string
+      agent:
+        type: string
+      agent-name:
+        description: AgentName is set on responses.
+        type: string
+    type: object
+  handler.ruleActionRequest:
+    properties:
+      delay:
+        type: string
+      effector:
+        $ref: '#/definitions/handler.ruleActionEffector'
+      max-repeats:
+        type: integer
+      repeat:
+        type: string
+      target:
+        $ref: '#/definitions/handler.ruleActionTarget'
+    type: object
+  handler.ruleActionResponse:
+    properties:
+      created-at:
+        type: string
+      delay:
+        type: string
+      effector:
+        $ref: '#/definitions/handler.ruleActionEffector'
+      id:
+        type: string
+      max-repeats:
+        type: integer
+      repeat:
+        type: string
+      status:
+        description: Status is ok, or degraded when no fresh instance of the agent
+          registers the action.
+        type: string
+      target:
+        $ref: '#/definitions/handler.ruleActionTarget'
+      updated-at:
+        type: string
+      warnings:
+        items:
+          type: string
+        type: array
+    type: object
+  handler.ruleActionTarget:
+    properties:
+      expr:
+        type: string
+      identity:
+        type: string
+    type: object
+  handler.ruleEnabledRequest:
+    properties:
+      enabled:
+        type: boolean
+    type: object
+  handler.ruleErrorResponse:
+    properties:
+      count:
+        type: integer
+      error:
+        type: string
+      expression:
+        type: string
+      first-seen:
+        type: string
+      last-seen:
+        type: string
+      rule-action-id:
+        type: string
+      subject-id:
+        type: string
+    type: object
+  handler.rulePreviewResponse:
+    properties:
+      actions:
+        items:
+          $ref: '#/definitions/handler.previewAction'
+        type: array
+      duration-ms:
+        type: integer
+      errors:
+        items:
+          $ref: '#/definitions/handler.previewError'
+        type: array
+      evaluated:
+        description: Evaluated is how many subjects were evaluated; Matched how many
+          match now.
+        type: integer
+      matched:
+        type: integer
+      subjects:
+        items:
+          $ref: '#/definitions/handler.previewSubject'
+        type: array
+      truncated:
+        description: 'Truncated: the source has more subjects than a preview evaluates
+          (10000).'
+        type: boolean
+      warnings:
+        items:
+          type: string
+        type: array
+      when-cost:
+        $ref: '#/definitions/handler.previewCost'
+    type: object
+  handler.ruleRequest:
+    properties:
+      actions:
+        items:
+          $ref: '#/definitions/handler.ruleActionRequest'
+        type: array
+      description:
+        type: string
+      enabled:
+        type: boolean
+      name:
+        type: string
+      trigger:
+        $ref: '#/definitions/handler.ruleTrigger'
+    type: object
+  handler.ruleResponse:
+    properties:
+      actions:
+        items:
+          $ref: '#/definitions/handler.ruleActionResponse'
+        type: array
+      created-at:
+        type: string
+      created-by:
+        type: string
+      description:
+        type: string
+      enabled:
+        type: boolean
+      errors:
+        description: Errors are recent evaluation failures (GET one rule only).
+        items:
+          $ref: '#/definitions/handler.ruleErrorResponse'
+        type: array
+      id:
+        type: string
+      name:
+        type: string
+      trigger:
+        $ref: '#/definitions/handler.ruleTrigger'
+      updated-at:
+        type: string
+      updated-by:
+        type: string
+      warnings:
+        description: Warnings from validation (save responses only), such as unguarded
+          map lookups.
+        items:
+          type: string
+        type: array
+    type: object
+  handler.ruleTrigger:
+    properties:
+      for:
+        description: For is how long when must hold for a subject before it counts
+          (30m, 7d).
+        type: string
+      if:
+        type: string
+      kind:
+        description: 'Kind is set on responses: state.'
+        type: string
+      "on":
+        description: On and If are event rules, not in phase 1.
+        items:
+          type: string
+        type: array
+      source:
+        type: string
+      when:
+        description: When is CEL returning bool, over `subject` and `now`.
+        type: string
     type: object
   handler.selectableUserResponse:
     properties:
@@ -12480,6 +12859,152 @@ definitions:
     - Second
     - Minute
     - Hour
+  types.EffectAction:
+    properties:
+      effect:
+        type: string
+      effector-action:
+        type: string
+      rule-action-id:
+        type: string
+    type: object
+  types.EffectApplied:
+    properties:
+      at:
+        type: string
+      generation:
+        type: integer
+      links:
+        items:
+          $ref: '#/definitions/types.EffectLink'
+        type: array
+      message:
+        type: string
+      refs:
+        additionalProperties: {}
+        type: object
+      status:
+        type: string
+    type: object
+  types.EffectChanges:
+    properties:
+      entered:
+        items:
+          type: string
+        type: array
+      left:
+        items:
+          type: string
+        type: array
+    type: object
+  types.EffectEvent:
+    properties:
+      document:
+        type: object
+      occurred-at:
+        type: string
+      type:
+        type: string
+    type: object
+  types.EffectException:
+    properties:
+      expires:
+        type: string
+      kind:
+        type: string
+      poam-id:
+        type: string
+      ref:
+        type: string
+      risk-id:
+        type: string
+    type: object
+  types.EffectLink:
+    properties:
+      href:
+        type: string
+      rel:
+        type: string
+      title:
+        type: string
+    type: object
+  types.EffectRule:
+    properties:
+      id:
+        type: string
+      kind:
+        description: state | event
+        type: string
+      name:
+        type: string
+    type: object
+  types.EffectSubject:
+    properties:
+      document:
+        type: object
+      entered-at:
+        type: string
+      id:
+        type: string
+      matched-since:
+        type: string
+      title:
+        type: string
+      url:
+        type: string
+    type: object
+  types.EffectTarget:
+    properties:
+      identity:
+        type: string
+      scheme:
+        type: string
+      value:
+        type: string
+    type: object
+  types.EffectTrigger:
+    properties:
+      changes:
+        $ref: '#/definitions/types.EffectChanges'
+      event:
+        $ref: '#/definitions/types.EffectEvent'
+      source:
+        type: string
+      subjects:
+        items:
+          $ref: '#/definitions/types.EffectSubject'
+        type: array
+    type: object
+  types.EffectorActionTargets:
+    properties:
+      exclude:
+        items:
+          type: string
+        type: array
+      include:
+        items:
+          type: string
+        type: array
+    type: object
+  types.EffectorObservationType:
+    properties:
+      kind:
+        type: string
+      type:
+        type: string
+    type: object
+  types.EffectorTargetScheme:
+    properties:
+      description:
+        type: string
+      example:
+        type: string
+      name:
+        type: string
+      value-pattern:
+        description: RE2, anchored
+        type: string
+    type: object
   workflow.EvidenceSubmission:
     properties:
       description:
@@ -16616,6 +17141,56 @@ paths:
       summary: Get dashboard suggestions feature configuration
       tags:
       - Dashboard Suggestions
+  /effector-actions:
+    get:
+      description: The effector actions agents registered, one per (agent, action),
+        as the most recently seen instance registered it. Filter by agent (ID), rule
+        kind, effect type and target scheme.
+      parameters:
+      - description: Agent ID
+        in: query
+        name: agent
+        type: string
+      - description: Rule kind the action supports (state, event)
+        in: query
+        name: kind
+        type: string
+      - description: Effect type
+        in: query
+        name: effect
+        type: string
+      - description: A target scheme the action accepts
+        in: query
+        name: target-scheme
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataListResponse-handler_effectorActionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: List effector actions
+      tags:
+      - Rules
   /evidence:
     post:
       consumes:
@@ -35332,6 +35907,524 @@ paths:
       summary: Get risk score timeseries
       tags:
       - Risks
+  /rules:
+    get:
+      description: Lists rules with their actions, newest first.
+      parameters:
+      - description: Only rules over this source
+        in: query
+        name: source
+        type: string
+      - description: Only enabled (true) or disabled (false) rules
+        in: query
+        name: enabled
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataListResponse-handler_ruleResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: List rules
+      tags:
+      - Rules
+    post:
+      consumes:
+      - application/json
+      description: Creates a rule and its actions. Expressions are compiled and type-checked
+        against the source and costed, and every action's agent, effector action and
+        fixed target are checked; failures are a 422 with field errors. Saving needs
+        type-level read on the source's resource (403 otherwise). An enabled rule
+        (the default) is evaluated against every current subject in the background.
+      parameters:
+      - description: Rule
+        in: body
+        name: rule
+        required: true
+        schema:
+          $ref: '#/definitions/handler.ruleRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_ruleResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Create a rule
+      tags:
+      - Rules
+  /rules/{id}:
+    delete:
+      description: Deletes a rule and its actions. Its effects are cleared on their
+        agents (transition removed).
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Delete a rule
+      tags:
+      - Rules
+    get:
+      description: A rule with its actions and its recent evaluation errors.
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_ruleResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Get a rule
+      tags:
+      - Rules
+    put:
+      consumes:
+      - application/json
+      description: 'Changes the rule''s own fields: name, description and trigger
+        (its source can''t change). Actions change through their own routes. A trigger
+        change re-evaluates the rule; effects are diffed by (action, target), so unchanged
+        effects keep their state and generation. Needs type-level read on the source''s
+        resource.'
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Rule (actions are ignored)
+        in: body
+        name: rule
+        required: true
+        schema:
+          $ref: '#/definitions/handler.ruleRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_ruleResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Update a rule
+      tags:
+      - Rules
+  /rules/{id}/actions:
+    post:
+      consumes:
+      - application/json
+      description: Adds an action to a rule; the API assigns its ID, which never changes.
+        Validated like the actions of a new rule. Needs type-level read on the source's
+        resource.
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Rule action
+        in: body
+        name: action
+        required: true
+        schema:
+          $ref: '#/definitions/handler.ruleActionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_ruleActionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Add a rule action
+      tags:
+      - Rules
+  /rules/{id}/actions/{actionId}:
+    delete:
+      description: Removes an action; its effects are cleared (transition removed).
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Rule action ID
+        in: path
+        name: actionId
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Remove a rule action
+      tags:
+      - Rules
+    get:
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Rule action ID
+        in: path
+        name: actionId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_ruleActionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Get a rule action
+      tags:
+      - Rules
+    put:
+      consumes:
+      - application/json
+      description: Replaces an action's effector, target, delay, repeat and max repeats.
+        A changed agent or effector action clears the action's effects on the old
+        agent (transition removed) and evaluates it from scratch; other changes re-evaluate
+        it, diffing effects by target. Needs type-level read on the source's resource.
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Rule action ID
+        in: path
+        name: actionId
+        required: true
+        type: string
+      - description: Rule action
+        in: body
+        name: action
+        required: true
+        schema:
+          $ref: '#/definitions/handler.ruleActionRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_ruleActionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Change a rule action
+      tags:
+      - Rules
+  /rules/{id}/enabled:
+    put:
+      consumes:
+      - application/json
+      description: Disabling clears every effect of the rule (transition disabled)
+        and stops evaluating it. Enabling evaluates it again from scratch. Needs type-level
+        read on the source's resource.
+      parameters:
+      - description: Rule ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Enabled
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/handler.ruleEnabledRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_ruleResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Enable or disable a rule
+      tags:
+      - Rules
+  /rules/preview:
+    post:
+      consumes:
+      - application/json
+      description: 'Evaluates a rule without saving it: the subjects that match now,
+        the targets each action resolves them to (with the format and allowlist checks
+        applied, and the effect document each target would get), expression costs,
+        each effector''s status, evaluation errors and warnings. Validated like a
+        create (422 with field errors); needs type-level read on the source''s resource.
+        Evaluates at most 10000 subjects.'
+      parameters:
+      - description: Rule
+        in: body
+        name: rule
+        required: true
+        schema:
+          $ref: '#/definitions/handler.ruleRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.GenericDataResponse-handler_rulePreviewResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.Error'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.Error'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/api.Error'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.Error'
+      security:
+      - OAuth2Password: []
+      summary: Preview a rule
+      tags:
+      - Rules
   /rules/sources:
     get:
       description: 'The trigger catalogue: per source, the CEL declarations of its
