@@ -192,7 +192,7 @@ func NewServiceWithDigest(
 	}
 
 	// Initialize evidence integration and set it on the executor
-	evidenceIntegration := workflow.NewEvidenceIntegration(db, logger, gracePeriodDays)
+	evidenceIntegration := workflow.NewEvidenceIntegration(db, logger, gracePeriodDays).WithDomainEvents(digestCfg.EffectorDomainEvents())
 	executor.SetEvidenceIntegration(evidenceIntegration)
 
 	// Set evidence integration on step execution service

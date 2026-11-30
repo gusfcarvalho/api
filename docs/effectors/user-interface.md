@@ -222,8 +222,8 @@ stays active unless:
 | What happens | Transition | Delivered |
 | --- | --- | --- |
 | The subjects or exceptions behind it change | `updated` | Once per change |
-| `repeat` elapses | `repeated` | Once per interval, up to `max_repeats` |
-| `max_repeats` is reached | `finished` | Once |
+| `repeat` elapses | `repeated` | Once per interval, until the last repeat |
+| The last repeat (`max_repeats`) is reached | `finished` | Once, instead of that repeat |
 | `when` stops holding | `cleared` | Once |
 | An admin redelivers it | `redelivered` | Once per request |
 
@@ -234,13 +234,15 @@ clears and holds again later, that's a new activation (after `for` again).
 So "notify, and notify again every 24h until fixed" is one rule action with `repeat: 24h`,
 not a second action.
 
-**Finished, not cleared.** With `max_repeats: 10`, after the tenth repeat the effect becomes
-`finished`: the condition still holds, but the rule stops acting on it. That covers subjects
-that never change again, for example evidence from a stream that stopped reporting. A
-finished effect:
+**Finished, not cleared.** With `max_repeats: 10`, the tenth repeat is itself delivered as
+`finished` (with `repeat-count` 10), not as a tenth `repeated` followed by a separate
+`finished` one interval later: the condition still holds, but the rule stops acting on it.
+That covers subjects that never change again, for example evidence from a stream that
+stopped reporting. A finished effect:
 
-- gets one `finished` delivery, so the plugin can say so (for example "no more reminders")
-  instead of resolving anything;
+- gets one `finished` delivery, the last repeat, so the plugin can act once more and say
+  it's the last (for example "still failing, repeat 10 of 10, no more reminders") instead of
+  resolving anything;
 - stays `finished` while the same subjects keep matching;
 - **triggers again on a new condition**: if a new subject enters it, it's active again, with
   its repeat count back to 0;

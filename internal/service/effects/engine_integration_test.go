@@ -5,6 +5,7 @@ package effects_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"sync"
 	"testing"
@@ -218,18 +219,25 @@ func (s *EngineSuite) TestLifecycle() {
 	s.Equal(0, e.RepeatCount)
 	s.Equal(int64(3), e.Generation)
 
-	// Two more repeats, then finished instead of a third.
-	for i, d := range []time.Duration{150, 210} {
-		s.at(d * time.Minute)
-		s.tick(alice)
-		s.Equal(i+1, s.effect(alice).RepeatCount)
-	}
-	s.at(270 * time.Minute)
+	// One more repeat, then the second (last, max_repeats 2) repeat is itself delivered
+	// as finished, with repeat-count 2.
+	s.at(150 * time.Minute)
+	s.tick(alice)
+	e = s.effect(alice)
+	s.Equal(effects.TransitionRepeated, e.Transition)
+	s.Equal(1, e.RepeatCount)
+	s.at(210 * time.Minute)
 	s.tick(alice)
 	e = s.effect(alice)
 	s.Equal(effectors.EffectStateFinished, e.State)
 	s.Equal(effects.TransitionFinished, e.Transition)
-	s.Equal(int64(6), e.Generation)
+	s.Equal(2, e.RepeatCount)
+	s.Equal(int64(5), e.Generation)
+
+	// No more repeats: a later tick changes nothing.
+	s.at(270 * time.Minute)
+	s.tick(alice)
+	s.Equal(int64(5), s.effect(alice).Generation)
 
 	// A passes: B still holds, the effect stays finished, nothing is delivered.
 	s.at(280 * time.Minute)
@@ -237,7 +245,7 @@ func (s *EngineSuite) TestLifecycle() {
 	s.evaluate(a)
 	e = s.effect(alice)
 	s.Equal(effectors.EffectStateFinished, e.State)
-	s.Equal(int64(6), e.Generation)
+	s.Equal(int64(5), e.Generation)
 
 	// B passes: cleared.
 	s.at(290 * time.Minute)
@@ -246,19 +254,20 @@ func (s *EngineSuite) TestLifecycle() {
 	e = s.effect(alice)
 	s.Equal(effectors.EffectStateInactive, e.State)
 	s.Equal(effects.TransitionCleared, e.Transition)
-	s.Equal(int64(7), e.Generation)
+	s.Equal(int64(6), e.Generation)
 
-	s.Equal([]int64{1, 2, 3, 4, 5, 6, 7}, s.deliveredGenerations(e.ID))
+	s.Equal([]int64{1, 2, 3, 4, 5, 6}, s.deliveredGenerations(e.ID))
 	h := s.history(e.ID)
-	s.Require().Len(h, 7)
+	s.Require().Len(h, 6)
 	transitions := []string{}
 	for _, row := range h {
 		transitions = append(transitions, row.Transition)
 	}
-	s.Equal([]string{"activated", "repeated", "updated", "repeated", "repeated", "finished", "cleared"}, transitions)
+	s.Equal([]string{"activated", "repeated", "updated", "repeated", "finished", "cleared"}, transitions)
+	s.Equal(2, h[4].RepeatCount, "the finished delivery is repeat 2 of 2")
 	s.Equal([]string{a.String()}, []string(h[0].Entered))
 	s.Equal([]string{b.String()}, []string(h[2].Entered))
-	s.Equal([]string{b.String()}, []string(h[6].Left))
+	s.Equal([]string{b.String()}, []string(h[5].Left))
 
 	var matches int64
 	s.Require().NoError(s.DB.Model(&effectors.RuleSubjectMatch{}).Count(&matches).Error)
@@ -550,4 +559,168 @@ func (s *EngineSuite) TestDisabledRulesAreNotEvaluated() {
 	var count int64
 	s.Require().NoError(s.DB.Model(&effectors.Effect{}).Count(&count).Error)
 	s.Zero(count)
+}
+
+func (s *EngineSuite) countRows(model any) int64 {
+	var n int64
+	s.Require().NoError(s.DB.Model(model).Count(&n).Error)
+	return n
+}
+
+// Disabling a rule locks it; an evaluation or backfill that starts meanwhile waits, then
+// sees it disabled and writes nothing for it.
+func (s *EngineSuite) TestEvaluationWaitsForADisableAndSkipsTheRule() {
+	ctx := context.Background()
+	s.Require().NoError(s.DB.Model(&effectors.Rule{}).Where("id = ?", s.rule.ID).Update("for_seconds", 0).Error)
+	a := uuid.New()
+	s.collect(a, "UALICE", "not-satisfied")
+
+	tx := s.DB.Begin()
+	defer tx.Rollback()
+	s.Require().NoError(tx.Model(&effectors.Rule{}).Where("id = ?", s.rule.ID).Update("enabled", false).Error)
+	_, err := s.engine.Apply(ctx, tx, rules.Change{Kind: rules.RuleDisabled, Rule: s.rule})
+	s.Require().NoError(err)
+
+	done := make(chan error, 2)
+	go func() { done <- s.engine.EvaluateSubject(ctx, effectors.SourceEvidence, a) }()
+	go func() { done <- s.engine.Backfill(ctx, s.rule.ID, nil) }()
+	select {
+	case err := <-done:
+		s.Failf("an evaluation finished while the disable held the rule", "err: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	s.Require().NoError(tx.Commit().Error)
+	for range 2 {
+		select {
+		case err := <-done:
+			s.Require().NoError(err)
+		case <-time.After(10 * time.Second):
+			s.FailNow("evaluation still blocked after the disable committed")
+		}
+	}
+
+	s.Zero(s.countRows(&effectors.RuleSubjectMatch{}), "no match written for a disabled rule")
+	s.Zero(s.countRows(&effectors.EffectSubject{}), "no subject joined an effect of a disabled rule")
+	s.Empty(s.sched.deliveries)
+}
+
+// failingScheduler fails every enqueue.
+type failingScheduler struct{}
+
+func (failingScheduler) EnqueueTick(context.Context, uuid.UUID, time.Time) error {
+	return errors.New("queue down")
+}
+
+func (failingScheduler) EnqueueDeliver(context.Context, uuid.UUID, int64) error {
+	return errors.New("queue down")
+}
+
+func (failingScheduler) EnqueueBackfill(context.Context, uuid.UUID, *uuid.UUID) error {
+	return errors.New("queue down")
+}
+
+func (s *EngineSuite) engineJobs(processed bool) []effectors.DomainEvent {
+	var rows []effectors.DomainEvent
+	q := s.DB.Where("source = ?", effectors.SourceEngine).Order("id")
+	if processed {
+		q = q.Where("processed_at IS NOT NULL")
+	} else {
+		q = q.Where("processed_at IS NULL")
+	}
+	s.Require().NoError(q.Find(&rows).Error)
+	return rows
+}
+
+// The engine writes its jobs to the outbox with the transaction that decided them: once
+// enqueued they're marked processed, and when the enqueue fails they stay for the
+// dispatcher, the evaluation still succeeding.
+func (s *EngineSuite) TestJobsAreWrittenToTheOutbox() {
+	a := uuid.New()
+	s.collect(a, "UALICE", "not-satisfied")
+	s.evaluate(a)
+	s.Empty(s.engineJobs(false))
+	s.Len(s.engineJobs(true), 1, "the tick at the end of `for`, enqueued")
+
+	env, err := rules.NewEvidenceEnv(0)
+	s.Require().NoError(err)
+	failing := effects.NewEngine(s.DB, env, failingScheduler{}, 10*time.Minute, nil).WithClock(func() time.Time { return s.clock })
+	s.at(10 * time.Minute)
+	s.Require().NoError(failing.Tick(context.Background(), s.effect("slack-user:UALICE").ID))
+	e := s.effect("slack-user:UALICE")
+	s.Equal(int64(1), e.Generation)
+
+	pending := s.engineJobs(false)
+	s.Require().Len(pending, 2, "the delivery and the next repeat's tick")
+	byKind := map[string]effectors.DomainEvent{}
+	for _, row := range pending {
+		byKind[row.Kind] = row
+	}
+	deliver := byKind[effectors.DomainEventEffectDeliver]
+	s.Equal(e.ID, deliver.SubjectID)
+	var dp effects.DeliverPayload
+	s.Require().NoError(json.Unmarshal(deliver.Payload, &dp))
+	s.Equal(int64(1), dp.Generation)
+	tick := byKind[effectors.DomainEventEffectTick]
+	var tp effects.TickPayload
+	s.Require().NoError(json.Unmarshal(tick.Payload, &tp))
+	s.True(tp.At.Equal(s.t0.Add(70*time.Minute)), "next repeat at %s", tp.At)
+
+	// A rule change's jobs (a backfill) are written with the change too.
+	var after rules.AfterCommit
+	s.Require().NoError(s.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		after, err = failing.Apply(context.Background(), tx, rules.Change{Kind: rules.RuleTriggerChanged, Rule: s.rule})
+		return err
+	}))
+	s.Error(after(context.Background()))
+	backfills := 0
+	for _, row := range s.engineJobs(false) {
+		if row.Kind == effectors.DomainEventRuleBackfill {
+			backfills++
+			s.Equal(s.rule.ID, row.SubjectID)
+		}
+	}
+	s.Equal(1, backfills)
+}
+
+// rules.sweep re-evaluates only subjects whose result depends on now: a failing stream
+// that isn't stale yet is watched, a passing one isn't, and once it's stale it matches.
+func (s *EngineSuite) TestSweepReevaluatesNowDependentSubjects() {
+	bob := "slack-user:UBOB"
+	stale := effectors.Rule{
+		Name: "stale failing evidence", Source: effectors.SourceEvidence, Kind: effectors.RuleKindState,
+		WhenExpr: `subject.status == "not-satisfied" && now - subject.end > duration("1h")`, Enabled: true,
+		Actions: []effectors.RuleAction{{AgentID: *s.agent.ID, EffectorAction: "notify-owner", TargetIdentity: &bob, Status: effectors.RuleActionStatusOK}},
+	}
+	s.Require().NoError(s.DB.Create(&stale).Error)
+
+	failing, passing := uuid.New(), uuid.New()
+	s.collect(failing, "UALICE", "not-satisfied")
+	s.collect(passing, "UALICE", "satisfied")
+	s.evaluate(failing)
+	s.evaluate(passing)
+
+	var watches []effectors.RuleSubjectWatch
+	s.Require().NoError(s.DB.Find(&watches).Error)
+	s.Require().Len(watches, 1, "only the failing stream can start matching as time passes")
+	s.Equal(failing, watches[0].SubjectID)
+	s.Equal(stale.ID, watches[0].RuleID)
+
+	// A backfill of the rule is running: the sweep leaves it alone.
+	s.at(2 * time.Hour)
+	res, err := s.engine.Sweep(context.Background(), map[uuid.UUID]struct{}{stale.ID: {}})
+	s.Require().NoError(err)
+	s.Equal(effects.SweepResult{}, res)
+
+	res, err = s.engine.Sweep(context.Background(), nil)
+	s.Require().NoError(err)
+	s.Equal(effects.SweepResult{Rules: 1, Subjects: 1}, res)
+	var match effectors.RuleSubjectMatch
+	s.Require().NoError(s.DB.First(&match, "rule_id = ? AND subject_id = ?", stale.ID, failing).Error)
+	s.True(match.NowDependent, "the match is swept too")
+	s.Zero(s.countRows(&effectors.RuleSubjectWatch{}))
+	s.Equal(effectors.EffectStateActive, s.effect(bob).State)
+
+	// The status-only rule wasn't re-evaluated by the sweep (its effect is still pending).
+	s.Equal(effectors.EffectStatePending, s.effect("slack-user:UALICE").State)
 }

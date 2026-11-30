@@ -10,6 +10,7 @@ import (
 	"github.com/compliance-framework/api/internal/api"
 	"github.com/compliance-framework/api/internal/api/middleware"
 	"github.com/compliance-framework/api/internal/config"
+	"github.com/compliance-framework/api/internal/service"
 	"github.com/compliance-framework/api/internal/service/effector"
 	"github.com/compliance-framework/api/internal/service/effects"
 	"github.com/compliance-framework/api/internal/service/relational/effectors"
@@ -167,12 +168,14 @@ func (h *EffectsHandler) internalError(ctx *echo.Context, what string, err error
 // ListForRule godoc
 //
 //	@Summary		List a rule's effects
-//	@Description	The effects of a rule, one per (rule action, target): pending (inside for or delay), active, finished, or inactive, with their subjects.
+//	@Description	The effects of a rule, one per (rule action, target): pending (inside for or delay), active, finished, or inactive, with their subjects. Most recently changed first, paginated.
 //	@Tags			Rules
 //	@Produce		json
 //	@Param			id		path		string	true	"Rule ID"
 //	@Param			state	query		string	false	"Only effects in this state"
-//	@Success		200		{object}	handler.GenericDataListResponse[handler.effectResponse]
+//	@Param			page	query		int		false	"Page number (from 1)"
+//	@Param			limit	query		int		false	"Page size (default 50, max 100)"
+//	@Success		200		{object}	service.ListResponse[handler.effectResponse]
 //	@Failure		400		{object}	api.Error
 //	@Failure		401		{object}	api.Error
 //	@Failure		403		{object}	api.Error
@@ -184,12 +187,20 @@ func (h *EffectsHandler) ListForRule(ctx *echo.Context) error {
 	if err != nil {
 		return ctx.JSON(http.StatusBadRequest, api.InvalidUUID())
 	}
-	q := h.db.WithContext(ctx.Request().Context()).Where("rule_id = ?", ruleID).Order("updated_at DESC, id")
+	page, err := service.NewPaginationConfig().ParseParams(ctx)
+	if err != nil {
+		return ctx.JSON(http.StatusBadRequest, api.NewError(err))
+	}
+	q := h.db.WithContext(ctx.Request().Context()).Model(&effectors.Effect{}).Where("rule_id = ?", ruleID)
 	if state := ctx.QueryParam("state"); state != "" {
 		q = q.Where("state = ?", state)
 	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return h.internalError(ctx, "count effects", err)
+	}
 	var list []effectors.Effect
-	if err := q.Find(&list).Error; err != nil {
+	if err := q.Order("updated_at DESC, id").Limit(page.Limit).Offset(page.Offset).Find(&list).Error; err != nil {
 		return h.internalError(ctx, "list effects", err)
 	}
 	ids := make([]uuid.UUID, 0, len(list))
@@ -204,7 +215,7 @@ func (h *EffectsHandler) ListForRule(ctx *echo.Context) error {
 	for _, e := range list {
 		out = append(out, renderEffect(e, subjects[e.ID]))
 	}
-	return ctx.JSON(http.StatusOK, GenericDataListResponse[effectResponse]{Data: out})
+	return ctx.JSON(http.StatusOK, service.NewListResponse(out, total, page.Page, page.Limit))
 }
 
 // Get godoc
@@ -335,9 +346,13 @@ func (h *EffectsHandler) Redeliver(ctx *echo.Context) error {
 	out := &effects.Outcome{}
 	var effect *effectors.Effect
 	err = h.db.WithContext(reqCtx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
 		var err error
-		effect, err = effects.NewMachine(tx, time.Now(), out).Redeliver(id)
-		return err
+		if effect, err = effects.NewMachine(tx, now, out).Redeliver(id); err != nil {
+			return err
+		}
+		// The delivery is written with the new generation, so it can't be lost.
+		return out.Persist(tx, now)
 	})
 	switch {
 	case errors.Is(err, effects.ErrEffectNotFound):
@@ -347,9 +362,17 @@ func (h *EffectsHandler) Redeliver(ctx *echo.Context) error {
 	case err != nil:
 		return h.internalError(ctx, "redeliver effect", err)
 	}
+	enqueued := true
 	for _, d := range out.Deliveries {
 		if err := h.jobs.EnqueueEffectDeliver(reqCtx, d.EffectID, d.Generation); err != nil {
-			return h.internalError(ctx, "enqueue redelivery", err)
+			// The outbox row stays; the dispatcher enqueues it.
+			h.sugar.Warnw("Enqueuing a redelivery failed; the outbox dispatcher will", "effect_id", d.EffectID, "error", err)
+			enqueued = false
+		}
+	}
+	if enqueued {
+		if err := out.Enqueued(reqCtx, h.db); err != nil {
+			h.sugar.Warnw("Marking a redelivery enqueued failed", "effect_id", id, "error", err)
 		}
 	}
 	subjects, err := h.subjectsByEffect(ctx, []uuid.UUID{id})

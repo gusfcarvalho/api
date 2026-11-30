@@ -13,6 +13,7 @@ import (
 	"github.com/compliance-framework/api/internal/authn"
 	"github.com/compliance-framework/api/internal/authz"
 	"github.com/compliance-framework/api/internal/config"
+	"github.com/compliance-framework/api/internal/service"
 	"github.com/compliance-framework/api/internal/service/relational"
 	"github.com/compliance-framework/api/internal/service/relational/effectors"
 	"github.com/compliance-framework/api/internal/service/rules"
@@ -468,8 +469,10 @@ func (h *RulesHandler) runAfter(ctx context.Context, after rules.AfterCommit) {
 	if after == nil {
 		return
 	}
+	// The jobs were written to the outbox with the change; if enqueuing them now fails, the
+	// dispatcher enqueues them.
 	if err := after(ctx); err != nil {
-		h.sugar.Errorw("Rules: after-commit work failed", "error", err)
+		h.sugar.Warnw("Rules: enqueuing after commit failed; the outbox dispatcher will", "error", err)
 	}
 }
 
@@ -507,21 +510,26 @@ func (h *RulesHandler) Sources(ctx *echo.Context) error {
 // List godoc
 //
 //	@Summary		List rules
-//	@Description	Lists rules with their actions, newest first.
+//	@Description	Lists rules with their actions, newest first, paginated.
 //	@Tags			Rules
 //	@Produce		json
 //	@Param			source	query		string	false	"Only rules over this source"
 //	@Param			enabled	query		bool	false	"Only enabled (true) or disabled (false) rules"
-//	@Success		200		{object}	handler.GenericDataListResponse[handler.ruleResponse]
+//	@Param			page	query		int		false	"Page number (from 1)"
+//	@Param			limit	query		int		false	"Page size (default 50, max 100)"
+//	@Success		200		{object}	service.ListResponse[handler.ruleResponse]
+//	@Failure		400		{object}	api.Error
 //	@Failure		401		{object}	api.Error
 //	@Failure		403		{object}	api.Error
 //	@Failure		500		{object}	api.Error
 //	@Security		OAuth2Password
 //	@Router			/rules [get]
 func (h *RulesHandler) List(ctx *echo.Context) error {
-	q := h.db.WithContext(ctx.Request().Context()).
-		Preload("Actions", func(db *gorm.DB) *gorm.DB { return db.Order("created_at, id") }).
-		Order("created_at DESC, id")
+	page, err := service.NewPaginationConfig().ParseParams(ctx)
+	if err != nil {
+		return ctx.JSON(http.StatusBadRequest, api.NewError(err))
+	}
+	q := h.db.WithContext(ctx.Request().Context()).Model(&effectors.Rule{})
 	if source := ctx.QueryParam("source"); source != "" {
 		q = q.Where("source = ?", source)
 	}
@@ -531,8 +539,13 @@ func (h *RulesHandler) List(ctx *echo.Context) error {
 	case "false":
 		q = q.Where("NOT enabled")
 	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return h.internalError(ctx, "count rules", err)
+	}
 	var list []effectors.Rule
-	if err := q.Find(&list).Error; err != nil {
+	if err := q.Preload("Actions", func(db *gorm.DB) *gorm.DB { return db.Order("created_at, id") }).
+		Order("created_at DESC, id").Limit(page.Limit).Offset(page.Offset).Find(&list).Error; err != nil {
 		return h.internalError(ctx, "list rules", err)
 	}
 	names := h.agentNames(ctx.Request().Context(), list)
@@ -540,7 +553,7 @@ func (h *RulesHandler) List(ctx *echo.Context) error {
 	for _, r := range list {
 		out = append(out, renderRule(r, names))
 	}
-	return ctx.JSON(http.StatusOK, GenericDataListResponse[ruleResponse]{Data: out})
+	return ctx.JSON(http.StatusOK, service.NewListResponse(out, total, page.Page, page.Limit))
 }
 
 // Get godoc

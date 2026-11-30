@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // backfillPageSize is how many subjects a backfill loads at a time.
@@ -51,15 +52,43 @@ func subjectLock(tx *gorm.DB, source string, subjectID uuid.UUID) error {
 // EvaluateSubject evaluates every enabled rule of the source against one subject (the
 // rules.evaluate-subject job), in one transaction.
 func (e *Engine) EvaluateSubject(ctx context.Context, source string, subjectID uuid.UUID) error {
+	return e.evaluateRules(ctx, source, subjectID, nil)
+}
+
+// lockEnabledRules loads the source's enabled rules (only those in onlyIDs, when set) with
+// their actions, holding a share lock on each rule row for the rest of the transaction.
+// Disabling or deleting a rule updates its row, so it waits for evaluations that locked it
+// and they, in turn, see it disabled or deleted (the WHERE is re-checked on the updated row):
+// an evaluation can't write matches or effect subjects for a rule that was just disabled.
+func lockEnabledRules(tx *gorm.DB, source string, onlyIDs []uuid.UUID) ([]effectors.Rule, error) {
+	q := tx.Model(&effectors.Rule{}).Clauses(clause.Locking{Strength: "SHARE"}).
+		Where("source = ? AND enabled", source).Order("id")
+	if onlyIDs != nil {
+		q = q.Where("id IN ?", onlyIDs)
+	}
+	var ids []uuid.UUID
+	if err := q.Pluck("id", &ids).Error; err != nil {
+		return nil, fmt.Errorf("lock rules: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var list []effectors.Rule
+	if err := tx.Preload("Actions", func(db *gorm.DB) *gorm.DB { return db.Order("id") }).
+		Where("id IN ?", ids).Order("id").Find(&list).Error; err != nil {
+		return nil, fmt.Errorf("load rules: %w", err)
+	}
+	return list, nil
+}
+
+// evaluateRules evaluates the source's enabled rules (only onlyIDs, when not nil) against
+// one subject, in one transaction.
+func (e *Engine) evaluateRules(ctx context.Context, source string, subjectID uuid.UUID, onlyIDs []uuid.UUID) error {
 	out := &Outcome{}
 	err := e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var list []effectors.Rule
-		if err := tx.Preload("Actions", func(db *gorm.DB) *gorm.DB { return db.Order("id") }).
-			Where("source = ? AND enabled", source).Order("id").Find(&list).Error; err != nil {
-			return fmt.Errorf("load rules: %w", err)
-		}
-		if len(list) == 0 {
-			return nil
+		list, err := lockEnabledRules(tx, source, onlyIDs)
+		if err != nil || len(list) == 0 {
+			return err
 		}
 		if err := subjectLock(tx, source, subjectID); err != nil {
 			return err
@@ -74,12 +103,21 @@ func (e *Engine) EvaluateSubject(ctx context.Context, source string, subjectID u
 				return err
 			}
 		}
-		return nil
+		return out.Persist(tx, ev.now)
 	})
 	if err != nil {
 		return err
 	}
-	return out.Flush(ctx, e.scheduler)
+	e.flush(ctx, out)
+	return nil
+}
+
+// flush enqueues an outcome after commit; a failure is logged, since the outbox rows the
+// transaction wrote get the jobs enqueued by the dispatcher instead.
+func (e *Engine) flush(ctx context.Context, out *Outcome) {
+	if err := out.Flush(ctx, e.db, e.scheduler); err != nil {
+		e.logger.Warnw("Enqueuing effect jobs after commit failed; the outbox dispatcher will", "error", err)
+	}
 }
 
 // Backfill evaluates one rule, or one of its actions, against every subject of its source
@@ -97,18 +135,6 @@ func (e *Engine) Backfill(ctx context.Context, ruleID uuid.UUID, actionID *uuid.
 	if !rule.Enabled || rule.Source != effectors.SourceEvidence {
 		return nil
 	}
-	actions := rule.Actions
-	if actionID != nil {
-		actions = nil
-		for _, a := range rule.Actions {
-			if a.ID == *actionID {
-				actions = append(actions, a)
-			}
-		}
-		if len(actions) == 0 {
-			return nil
-		}
-	}
 
 	after := uuid.Nil
 	for {
@@ -117,8 +143,12 @@ func (e *Engine) Backfill(ctx context.Context, ruleID uuid.UUID, actionID *uuid.
 			return err
 		}
 		for _, subjectID := range page {
-			if err := e.backfillSubject(ctx, &rule, actions, subjectID); err != nil {
+			done, err := e.backfillSubject(ctx, rule.ID, actionID, subjectID)
+			if err != nil {
 				return err
+			}
+			if done {
+				return nil // the rule was disabled or deleted while the backfill ran
 			}
 		}
 		if len(page) < backfillPageSize {
@@ -128,34 +158,54 @@ func (e *Engine) Backfill(ctx context.Context, ruleID uuid.UUID, actionID *uuid.
 	}
 }
 
-func (e *Engine) backfillSubject(ctx context.Context, rule *effectors.Rule, actions []effectors.RuleAction, subjectID uuid.UUID) error {
+// backfillSubject evaluates the rule (or one action) against one subject. It reports done
+// when the rule is no longer enabled (or its action is gone), so the backfill stops.
+func (e *Engine) backfillSubject(ctx context.Context, ruleID uuid.UUID, actionID *uuid.UUID, subjectID uuid.UUID) (bool, error) {
 	out := &Outcome{}
+	done := false
 	err := e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock the rule as evaluations do (rule, then subject), and re-check it: it may have
+		// been disabled, deleted or changed while the backfill ran.
+		list, err := lockEnabledRules(tx, effectors.SourceEvidence, []uuid.UUID{ruleID})
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			done = true
+			return nil
+		}
+		rule := &list[0]
+		actions := rule.Actions
+		if actionID != nil {
+			actions = nil
+			for _, a := range rule.Actions {
+				if a.ID == *actionID {
+					actions = append(actions, a)
+				}
+			}
+			if len(actions) == 0 {
+				done = true
+				return nil
+			}
+		}
 		if err := subjectLock(tx, rule.Source, subjectID); err != nil {
 			return err
 		}
-		// The rule may have been disabled or deleted while the backfill ran.
-		var current effectors.Rule
-		if err := tx.Select("id", "enabled", "when_expr", "for_seconds").First(&current, "id = ?", rule.ID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			}
-			return err
-		}
-		if !current.Enabled {
-			return nil
-		}
-		rule.WhenExpr, rule.ForSeconds = current.WhenExpr, current.ForSeconds
 		doc, err := rules.EvidenceSubjectFor(ctx, tx, subjectID)
 		if err != nil {
 			return err
 		}
-		return newEvaluator(e, tx, out).ruleSubject(rule, actions, subjectID, doc)
+		ev := newEvaluator(e, tx, out)
+		if err := ev.ruleSubject(rule, actions, subjectID, doc); err != nil {
+			return err
+		}
+		return out.Persist(tx, ev.now)
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	return out.Flush(ctx, e.scheduler)
+	e.flush(ctx, out)
+	return done, nil
 }
 
 // Tick re-runs the state machine for one effect at its scheduled time (effects.tick).
@@ -187,12 +237,16 @@ func (e *Engine) Tick(ctx context.Context, effectID uuid.UUID) error {
 		if !rule.Enabled {
 			return nil
 		}
-		return m.Settle(effect, &rule, &action, nil)
+		if err := m.Settle(effect, &rule, &action, nil); err != nil {
+			return err
+		}
+		return out.Persist(tx, m.now)
 	})
 	if err != nil {
 		return err
 	}
-	return out.Flush(ctx, e.scheduler)
+	e.flush(ctx, out)
+	return nil
 }
 
 // Apply implements rules.Lifecycle: it applies a rule or rule action change to effects
@@ -217,6 +271,9 @@ func (e *Engine) Apply(_ context.Context, tx *gorm.DB, change rules.Change) (rul
 			return nil, err
 		}
 		if err := tx.Where("rule_id = ?", rule.ID).Delete(&effectors.RuleSubjectMatch{}).Error; err != nil {
+			return nil, err
+		}
+		if err := tx.Where("rule_id = ?", rule.ID).Delete(&effectors.RuleSubjectWatch{}).Error; err != nil {
 			return nil, err
 		}
 	case rules.ActionCreated, rules.ActionChanged:
@@ -248,7 +305,11 @@ func (e *Engine) Apply(_ context.Context, tx *gorm.DB, change rules.Change) (rul
 	default:
 		return nil, fmt.Errorf("unknown rule change %q", change.Kind)
 	}
-	return func(ctx context.Context) error { return out.Flush(ctx, e.scheduler) }, nil
+	// The jobs are written with the change, so none is lost if enqueuing after commit fails.
+	if err := out.Persist(tx, m.now); err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error { return out.Flush(ctx, e.db, e.scheduler) }, nil
 }
 
 // evaluator evaluates rules against subjects inside one transaction, caching compiled
@@ -312,18 +373,25 @@ func (ev *evaluator) ruleSubject(rule *effectors.Rule, actions []effectors.RuleA
 	}
 
 	var res rules.SubjectResult
+	watch := false
 	if doc != nil {
 		when, err := ev.e.env.Compile(rules.ExprWhen, rule.WhenExpr)
 		if err != nil {
 			res.WhenErr = err
 		} else {
 			res = rules.EvaluateSubject(when, plans, doc, ev.now)
+			nowDependent := res.WhenErr == nil && when.DependsOnNow(doc)
 			if res.Matched {
-				if err := ev.saveMatch(rule, subjectID, doc, when.UsesNow); err != nil {
+				if err := ev.saveMatch(rule, subjectID, doc, nowDependent); err != nil {
 					return err
 				}
+			} else {
+				watch = nowDependent
 			}
 		}
+	}
+	if err := ev.saveWatch(rule.ID, subjectID, watch); err != nil {
+		return err
 	}
 	if res.WhenErr != nil {
 		if err := rules.RecordError(ev.tx, rule.ID, nil, subjectID, rule.WhenExpr, res.WhenErr, ev.now); err != nil {
@@ -377,6 +445,22 @@ func (ev *evaluator) saveMatch(rule *effectors.Rule, subjectID uuid.UUID, doc *r
 		ON CONFLICT (rule_id, subject_id) DO UPDATE SET
 			document = EXCLUDED.document, now_dependent = EXCLUDED.now_dependent, updated_at = EXCLUDED.updated_at`,
 		rule.ID, subjectID, ev.now, datatypes.JSON(raw), nowDependent, ev.now).Error
+}
+
+// saveWatch records (or forgets) that a subject which doesn't match could start matching as
+// time passes, for rules.sweep.
+func (ev *evaluator) saveWatch(ruleID, subjectID uuid.UUID, watch bool) error {
+	if !watch {
+		if err := ev.tx.Where("rule_id = ? AND subject_id = ?", ruleID, subjectID).Delete(&effectors.RuleSubjectWatch{}).Error; err != nil {
+			return fmt.Errorf("delete watch: %w", err)
+		}
+		return nil
+	}
+	row := effectors.RuleSubjectWatch{RuleID: ruleID, SubjectID: subjectID, UpdatedAt: ev.now}
+	if err := ev.tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error; err != nil {
+		return fmt.Errorf("save watch: %w", err)
+	}
+	return nil
 }
 
 func strValue(s *string) string {

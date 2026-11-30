@@ -72,6 +72,8 @@ type Compiled struct {
 	Cost    checker.CostEstimate
 	// UsesNow: the expression references `now`, so its result can change without a write.
 	UsesNow bool
+	// partial evaluates with `now` unknown (UsesNow only), for DependsOnNow.
+	partial cel.Program
 	// Warnings are non-fatal findings, such as unguarded map lookups.
 	Warnings []Issue
 }
@@ -177,14 +179,47 @@ func (e *Env) compile(kind, expr string) (*Compiled, error) {
 		return nil, &CompileError{Expr: expr, Issues: []Issue{{Message: err.Error()}}}
 	}
 	native := checked.NativeRep()
-	return &Compiled{
+	c := &Compiled{
 		Expr:     expr,
 		Kind:     kind,
 		Program:  prg,
 		Cost:     cost,
 		UsesNow:  referencesVariable(native, "now"),
 		Warnings: unguardedMapLookups(native),
-	}, nil
+	}
+	if c.UsesNow {
+		partial, err := e.env.Program(checked, cel.CostLimit(e.costLimit), cel.EvalOptions(cel.OptPartialEval))
+		if err != nil {
+			return nil, &CompileError{Expr: expr, Issues: []Issue{{Message: err.Error()}}}
+		}
+		c.partial = partial
+	}
+	return c, nil
+}
+
+// DependsOnNow reports whether the expression's result for this subject depends on `now`:
+// evaluated with `now` unknown (partial evaluation), the result is unknown. Such a subject
+// can change result without a write, so rules.sweep re-evaluates it; a subject whose result
+// is decided by its data alone needs no sweep. An evaluation error counts as dependent.
+func (c *Compiled) DependsOnNow(subject *EvidenceSubject) bool {
+	if !c.UsesNow {
+		return false
+	}
+	if c.partial == nil {
+		return true
+	}
+	if subject == nil {
+		subject = &EvidenceSubject{}
+	}
+	act, err := cel.PartialVars(map[string]any{"subject": subject}, cel.AttributePattern("now"))
+	if err != nil {
+		return true
+	}
+	val, _, err := c.partial.Eval(act)
+	if err != nil {
+		return true
+	}
+	return types.IsUnknown(val)
 }
 
 func issuesFrom(iss *cel.Issues) []Issue {

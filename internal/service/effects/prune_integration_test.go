@@ -86,3 +86,60 @@ func (s *PruneSuite) TestRetention() {
 	s.Equal(int64(1), count(&effectors.Effect{}, "id = ?", keptEffect.ID))
 	s.Equal(int64(3), count(&effectors.RuleAction{}, "true"))
 }
+
+// Inactive effects the agent no longer holds are pruned once old; held ones (a clear not
+// applied yet) are kept, with the deleted rule and action they belong to.
+func (s *PruneSuite) TestInactiveAndHeldEffects() {
+	agent, err := s.CreateAgent("a")
+	s.Require().NoError(err)
+	now := time.Now().UTC()
+	old := now.Add(-25 * time.Hour)
+	mk := func(name string) effectors.Rule {
+		target := "slack-user:UA"
+		r := effectors.Rule{Name: name, Source: effectors.SourceEvidence, Kind: effectors.RuleKindState, WhenExpr: "true", Enabled: true,
+			Actions: []effectors.RuleAction{{AgentID: *agent.ID, EffectorAction: "n", TargetIdentity: &target}}}
+		s.Require().NoError(s.DB.Create(&r).Error)
+		return r
+	}
+	live, deleted := mk("live"), mk("deleted")
+	effect := func(r effectors.Rule, target, state string, held bool, updated time.Time) effectors.Effect {
+		e := effectors.Effect{RuleID: r.ID, RuleActionID: r.Actions[0].ID, AgentID: *agent.ID, EffectorAction: "n",
+			TargetIdentity: target, State: state, Held: held}
+		s.Require().NoError(s.DB.Create(&e).Error)
+		s.Require().NoError(s.DB.Model(&effectors.Effect{}).Where("id = ?", e.ID).UpdateColumn("updated_at", updated).Error)
+		return e
+	}
+	clearedApplied := effect(live, "slack-user:U1", effectors.EffectStateInactive, false, old)
+	clearedHeld := effect(live, "slack-user:U2", effectors.EffectStateInactive, true, old)
+	clearedRecent := effect(live, "slack-user:U3", effectors.EffectStateInactive, false, now)
+	active := effect(live, "slack-user:U4", effectors.EffectStateActive, true, old)
+	removedHeld := effect(deleted, "slack-user:U5", effectors.EffectStateInactive, true, old)
+
+	s.Require().NoError(s.DB.Model(&effectors.RuleAction{}).Where("rule_id = ?", deleted.ID).Update("deleted_at", old).Error)
+	s.Require().NoError(s.DB.Model(&effectors.Rule{}).Where("id = ?", deleted.ID).Update("deleted_at", old).Error)
+
+	res, err := Prune(context.Background(), s.DB, now.Add(-Retention))
+	s.Require().NoError(err)
+	s.Equal(int64(1), res.Effects)
+	s.Zero(res.Rules, "a rule with a held removed effect stays")
+	s.Zero(res.RuleActions)
+
+	exists := func(id uuid.UUID) bool {
+		var n int64
+		s.Require().NoError(s.DB.Model(&effectors.Effect{}).Where("id = ?", id).Count(&n).Error)
+		return n == 1
+	}
+	s.False(exists(clearedApplied.ID), "an old applied clear is pruned")
+	s.True(exists(clearedHeld.ID), "a clear not applied yet is held")
+	s.True(exists(clearedRecent.ID))
+	s.True(exists(active.ID))
+	s.True(exists(removedHeld.ID), "a removed effect not applied yet is held")
+
+	// Once the agent applies it, the effect, its action and rule go.
+	s.Require().NoError(s.DB.Model(&effectors.Effect{}).Where("id = ?", removedHeld.ID).UpdateColumn("held", false).Error)
+	res, err = Prune(context.Background(), s.DB, now.Add(-Retention))
+	s.Require().NoError(err)
+	s.Equal(int64(1), res.Rules)
+	s.Equal(int64(1), res.RuleActions)
+	s.False(exists(removedHeld.ID))
+}

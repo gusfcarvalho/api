@@ -18,12 +18,15 @@ const Retention = 24 * time.Hour
 
 // PruneResult counts what Prune deleted.
 type PruneResult struct {
-	History, Deliveries, DomainEvents, Rules, RuleActions int64
+	History, Deliveries, DomainEvents, Rules, RuleActions, Effects int64
 }
 
 // Prune deletes effect history and deliveries recorded before olderThan, processed outbox
-// rows processed before it, and rules and rule actions soft-deleted before it (with the
-// effects they left behind).
+// rows processed before it, inactive effects the agent no longer holds that last changed
+// before it (they're created again when they match again), and rules and rule actions
+// soft-deleted before it with the effects they left behind. An effect still held (its
+// removed or cleared delivery not applied yet) is never deleted: it keeps its rule action
+// and rule until the agent applies it or the agent is deleted.
 func Prune(ctx context.Context, db *gorm.DB, olderThan time.Time) (PruneResult, error) {
 	var res PruneResult
 	db = db.WithContext(ctx)
@@ -43,6 +46,18 @@ func Prune(ctx context.Context, db *gorm.DB, olderThan time.Time) (PruneResult, 
 	}
 	res.DomainEvents = n
 
+	// Inactive, not held, no subjects. Effects a concurrent evaluation is joining are locked
+	// by it (see ReconcileSubject) and re-checked once it commits.
+	r = db.Exec(`
+		DELETE FROM ccf_effects e
+		WHERE e.state = ? AND NOT e.held AND e.updated_at < ?
+		AND NOT EXISTS (SELECT 1 FROM ccf_effect_subjects s WHERE s.effect_id = e.id)`,
+		effectors.EffectStateInactive, olderThan)
+	if r.Error != nil {
+		return res, fmt.Errorf("prune inactive effects: %w", r.Error)
+	}
+	res.Effects = r.RowsAffected
+
 	err = db.Transaction(func(tx *gorm.DB) error {
 		var ruleIDs, actionIDs []uuid.UUID
 		if err := tx.Unscoped().Model(&effectors.Rule{}).Where("deleted_at IS NOT NULL AND deleted_at < ?", olderThan).Pluck("id", &ruleIDs).Error; err != nil {
@@ -56,7 +71,22 @@ func Prune(ctx context.Context, db *gorm.DB, olderThan time.Time) (PruneResult, 
 			return err
 		}
 		if len(actionIDs) > 0 {
-			if err := tx.Where("rule_action_id IN ?", actionIDs).Delete(&effectors.Effect{}).Error; err != nil {
+			// Keep actions (and their rules) whose effects the agent still holds.
+			var held []uuid.UUID
+			if err := tx.Model(&effectors.Effect{}).Where("rule_action_id IN ? AND held", actionIDs).Distinct().Pluck("rule_action_id", &held).Error; err != nil {
+				return err
+			}
+			actionIDs = without(actionIDs, held)
+		}
+		if len(ruleIDs) > 0 {
+			var held []uuid.UUID
+			if err := tx.Model(&effectors.Effect{}).Where("rule_id IN ? AND held", ruleIDs).Distinct().Pluck("rule_id", &held).Error; err != nil {
+				return err
+			}
+			ruleIDs = without(ruleIDs, held)
+		}
+		if len(actionIDs) > 0 {
+			if err := tx.Where("rule_action_id IN ? AND NOT held", actionIDs).Delete(&effectors.Effect{}).Error; err != nil {
 				return err
 			}
 			r := tx.Unscoped().Where("id IN ?", actionIDs).Delete(&effectors.RuleAction{})
@@ -66,10 +96,13 @@ func Prune(ctx context.Context, db *gorm.DB, olderThan time.Time) (PruneResult, 
 			res.RuleActions = r.RowsAffected
 		}
 		if len(ruleIDs) > 0 {
-			if err := tx.Where("rule_id IN ?", ruleIDs).Delete(&effectors.Effect{}).Error; err != nil {
+			if err := tx.Where("rule_id IN ? AND NOT held", ruleIDs).Delete(&effectors.Effect{}).Error; err != nil {
 				return err
 			}
 			if err := tx.Where("rule_id IN ?", ruleIDs).Delete(&effectors.RuleSubjectMatch{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("rule_id IN ?", ruleIDs).Delete(&effectors.RuleSubjectWatch{}).Error; err != nil {
 				return err
 			}
 			if err := tx.Where("rule_id IN ?", ruleIDs).Delete(&effectors.RuleError{}).Error; err != nil {
@@ -89,22 +122,77 @@ func Prune(ctx context.Context, db *gorm.DB, olderThan time.Time) (PruneResult, 
 	return res, nil
 }
 
-// NowDependentRules returns the enabled rules whose `when` references now: their result can
-// change without a write, so rules.sweep re-evaluates them.
-func (e *Engine) NowDependentRules(ctx context.Context) ([]uuid.UUID, error) {
-	var list []effectors.Rule
-	if err := e.db.WithContext(ctx).Select("id", "when_expr").Where("enabled").Order("id").Find(&list).Error; err != nil {
-		return nil, err
+func without(ids, drop []uuid.UUID) []uuid.UUID {
+	if len(drop) == 0 {
+		return ids
 	}
-	var out []uuid.UUID
+	skip := map[uuid.UUID]struct{}{}
+	for _, id := range drop {
+		skip[id] = struct{}{}
+	}
+	out := ids[:0:0]
+	for _, id := range ids {
+		if _, ok := skip[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// SweepResult counts what Sweep re-evaluated.
+type SweepResult struct {
+	Rules, Subjects int
+}
+
+// Sweep re-evaluates the subjects whose result depends on now (rules.sweep): matches
+// flagged now_dependent and watched subjects that don't match yet, of the enabled rules
+// whose `when` references now, except rules in skip (a backfill of the rule is running or
+// queued, and evaluates every subject anyway). Each subject is evaluated against only
+// those rules.
+func (e *Engine) Sweep(ctx context.Context, skip map[uuid.UUID]struct{}) (SweepResult, error) {
+	var res SweepResult
+	var list []effectors.Rule
+	if err := e.db.WithContext(ctx).Select("id", "source", "when_expr").Where("enabled").Order("id").Find(&list).Error; err != nil {
+		return res, err
+	}
+	bySource := map[string][]uuid.UUID{}
 	for _, r := range list {
-		compiled, err := e.env.Compile(rules.ExprWhen, r.WhenExpr)
-		if err != nil {
+		if _, ok := skip[r.ID]; ok {
 			continue
 		}
-		if compiled.UsesNow {
-			out = append(out, r.ID)
+		compiled, err := e.env.Compile(rules.ExprWhen, r.WhenExpr)
+		if err != nil || !compiled.UsesNow {
+			continue
+		}
+		bySource[r.Source] = append(bySource[r.Source], r.ID)
+		res.Rules++
+	}
+	for source, ruleIDs := range bySource {
+		var subjects []struct {
+			SubjectID uuid.UUID
+			RuleID    uuid.UUID
+		}
+		if err := e.db.WithContext(ctx).Raw(`
+			SELECT subject_id, rule_id FROM ccf_rule_subject_matches WHERE now_dependent AND rule_id IN ?
+			UNION
+			SELECT subject_id, rule_id FROM ccf_rule_subject_watches WHERE rule_id IN ?
+			ORDER BY subject_id, rule_id`, ruleIDs, ruleIDs).Scan(&subjects).Error; err != nil {
+			return res, fmt.Errorf("list now-dependent subjects: %w", err)
+		}
+		for i := 0; i < len(subjects); {
+			subjectID := subjects[i].SubjectID
+			var only []uuid.UUID
+			for ; i < len(subjects) && subjects[i].SubjectID == subjectID; i++ {
+				only = append(only, subjects[i].RuleID)
+			}
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+			if err := e.evaluateRules(ctx, source, subjectID, only); err != nil {
+				return res, fmt.Errorf("sweep subject %s: %w", subjectID, err)
+			}
+			res.Subjects++
 		}
 	}
-	return out, nil
+	return res, nil
 }

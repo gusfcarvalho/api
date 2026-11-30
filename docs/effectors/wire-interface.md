@@ -328,7 +328,7 @@ content-type: application/json
 
 | Field | Notes |
 | --- | --- |
-| `transition` | `activated`, `updated`, `repeated` (the rule action's `repeat` elapsed; `repeat-count` says which), `finished` (`max_repeats` reached; no more repeats until the condition changes), `redelivered` (an admin asked to apply it again), `cleared`, `disabled` (the rule was disabled), `removed` (action, rule or agent deleted), `occurred` (event rule) |
+| `transition` | `activated`, `updated`, `repeated` (the rule action's `repeat` elapsed; `repeat-count` says which), `finished` (the last repeat: `repeat-count` = `max_repeats`; no more repeats until the condition changes), `redelivered` (an admin asked to apply it again), `cleared`, `disabled` (the rule was disabled), `removed` (action, rule or agent deleted), `occurred` (event rule) |
 | `state` | `active`, `finished`, `inactive`, `occurred` |
 | `trigger.subjects` | What caused this effect, for this target, now. For state rules, every subject that has entered it. Each has its `id`, `matched-since` (when it started matching), `entered-at` (when it counted, after `for` and `delay`), and `document`, the subject document the rule's expressions were evaluated against (the source's schema, kebab-case) |
 | `trigger.changes` | State rules: the subject IDs that `entered` or `left` with this generation. Lets a plugin act per subject (edit one message, resolve another) |
@@ -352,7 +352,8 @@ generation created before that report arrived.
 | `2xx` | Delivered. The result comes later through the status route |
 | `409` | The effector already has a higher generation for this effect: delivered, nothing to do |
 | `410` | The agent doesn't have the effector action: the rule action turns `degraded` |
-| `401`, `403` | Signature rejected, or the target doesn't match the action's targets: recorded, admins notified, no retries |
+| `401` | Signature rejected: the agent's effector turns `failing`, no retries |
+| `403` | The agent refused the target (`target-not-allowed`, `target-value-invalid`): recorded as an error of the rule action for the effect's subjects, no retries. The agent's status doesn't change |
 | `429`, `5xx`, timeout (10s) | Retry with exponential backoff and jitter for up to 24h |
 
 - The agent applies at most one generation per effect at a time, and drops a generation
@@ -374,7 +375,7 @@ All routes take the agent's JWT. An agent only sees and reports on effects it ow
 | --- | --- |
 | `PUT /api/agent/instances/{instanceId}/effector` | Register ([above](#registration)) |
 | `POST /api/agent/heartbeat` | Heartbeat ([above](#heartbeat)) |
-| `GET /api/agent/effects?plugin=&state=&cursor=` | Page through owned effects, any state. Same document as webhooks |
+| `GET /api/agent/effects?plugin=&state=&cursor=` | Page through the **held** set of owned effects ([What the agent holds](#what-the-agent-holds)): active, finished until applied, cleared until applied. Same document as webhooks |
 | `PUT /api/agent/instances/{instanceId}/targets` | Publish listed targets for actions with `publish-targets` ([below](#published-targets)) |
 | `GET /api/agent/effects/{effectId}` | One effect, current generation |
 | `PUT /api/agent/effects/{effectId}/status` | Report applied state |

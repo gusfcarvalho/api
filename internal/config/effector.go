@@ -63,3 +63,9 @@ func (c *EffectorConfig) CostLimit() uint64 {
 	}
 	return c.CELCostLimit
 }
+
+// EffectorDomainEvents reports whether evidence writes record domain events for the rule
+// engine: only when something dispatches them (effectors on and the worker service running).
+func (c *Config) EffectorDomainEvents() bool {
+	return c != nil && c.Effector.Enabled() && c.Worker != nil && c.Worker.Enabled
+}

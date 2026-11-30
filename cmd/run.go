@@ -164,7 +164,7 @@ func RunServer(cmd *cobra.Command, args []string) {
 	evidenceOpts := []evidencesvc.EvidenceServiceOption{evidencesvc.WithComponentDefinitionResolver(subjectTemplateService)}
 	// The rule engine's outbox is only written when something dispatches it: effectors on,
 	// and the worker service running.
-	if cfg.Effector.Enabled() && cfg.Worker != nil && cfg.Worker.Enabled {
+	if cfg.EffectorDomainEvents() {
 		evidenceOpts = append(evidenceOpts, evidencesvc.WithDomainEvents())
 	}
 	evidenceService := evidencesvc.NewEvidenceService(db, sugar, cfg, workerService, evidenceOpts...)

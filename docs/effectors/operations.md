@@ -66,6 +66,9 @@ also stop several collector pods from sending the same evidence. See
 | --- | --- |
 | Rules, rule actions, and each effect's **current** state (generation, desired state, last applied status and refs) | As long as the rule action and the effect exist |
 | Effect **history** (past generations and transitions), **deliveries** (webhook attempts) and decided **observations** | **24 hours**, then pruned by a periodic River job |
+| **Inactive effects** whose clear the agent applied (no longer held) | **24 hours** after they last changed; created again if they match again |
+| **Removed or cleared effects not applied yet** (still held), with their deleted rule action and rule | Until the agent applies the clear, or the agent is deleted |
+| Effector **registrations** (instances and their effector actions) | As long as the agent instance retention (`CCF_AGENT_INSTANCE_RETENTION`, 720h) since the instance was last seen |
 
 The effect views show the last 24 hours of history and deliveries. That's enough to debug
 "why is this still blocked?"; it isn't a long-term audit log.

@@ -30,6 +30,7 @@ type DelivererSuite struct {
 
 	mu       sync.Mutex
 	status   int
+	body     string
 	received []received
 }
 
@@ -43,6 +44,7 @@ func (s *DelivererSuite) SetupTest() {
 	s.Require().NoError(s.Migrator.Refresh())
 	s.signer = NewSigner(newKey(s.T()), nil)
 	s.status = http.StatusAccepted
+	s.body = ""
 	s.received = nil
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -54,13 +56,14 @@ func (s *DelivererSuite) SetupTest() {
 		_ = json.Unmarshal(body, &hook)
 		s.mu.Lock()
 		s.received = append(s.received, received{header: r.Header.Clone(), body: body, hook: hook})
-		status := s.status
+		status, respBody := s.status, s.body
 		s.mu.Unlock()
 		if hook.Type == types.EffectorEventVerify {
 			_ = json.NewEncoder(w).Encode(map[string]string{"challenge": hook.Challenge})
 			return
 		}
 		w.WriteHeader(status)
+		_, _ = w.Write([]byte(respBody))
 	}))
 	s.T().Cleanup(s.srv.Close)
 }
@@ -161,8 +164,22 @@ func (s *DelivererSuite) TestResponses() {
 	s.Require().NoError(s.DB.First(&action, "id = ?", effect.RuleActionID).Error)
 	s.Equal(effectors.RuleActionStatusDegraded, action.Status)
 
-	s.Equal(Done, deliver(http.StatusForbidden, false).Next, "401/403 aren't retried")
+	// A refused target is the rule action's problem: recorded against it, the agent stays
+	// ready.
+	s.body = `{"error":"target-not-allowed","message":"effect x"}`
+	s.Equal(Done, deliver(http.StatusForbidden, false).Next, "403 isn't retried")
+	s.body = ""
 	var ae effectors.AgentEffector
+	s.Require().NoError(s.DB.First(&ae, "agent_id = ?", agentID).Error)
+	s.Equal(effectors.AgentEffectorReady, ae.Status, "a refused target doesn't make the agent failing")
+	var ruleErr effectors.RuleError
+	s.Require().NoError(s.DB.First(&ruleErr, "rule_action_id = ?", effect.RuleActionID).Error)
+	s.Equal(effect.RuleID, ruleErr.RuleID)
+	s.Equal("slack-user:UALICE", ruleErr.Expression)
+	s.Contains(ruleErr.Error, "target-not-allowed")
+
+	// A rejected signature is the agent's problem.
+	s.Equal(Done, deliver(http.StatusUnauthorized, false).Next, "401 isn't retried")
 	s.Require().NoError(s.DB.First(&ae, "agent_id = ?", agentID).Error)
 	s.Equal(effectors.AgentEffectorFailing, ae.Status)
 
@@ -176,7 +193,7 @@ func (s *DelivererSuite) TestResponses() {
 	s.Equal(types.EffectStatusUnknown, *reloaded.AppliedStatus)
 
 	rows := s.deliveries(effect.ID)
-	s.Len(rows, 7)
+	s.Len(rows, 8)
 	for i, r := range rows {
 		s.Equal(i+1, r.Attempt)
 		s.Equal(WebhookID(effect.ID, 1), r.WebhookID, "the same webhook-id on every attempt")

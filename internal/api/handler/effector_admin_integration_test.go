@@ -274,3 +274,67 @@ func (s *EffectorAdminApiSuite) TestRedeliver() {
 	s.Equal(http.StatusConflict, s.do(http.MethodPost, "/api/effects/"+e.ID.String()+"/redeliver", nil).Code)
 	s.Equal(http.StatusNotFound, s.do(http.MethodPost, "/api/effects/"+uuid.NewString()+"/redeliver", nil).Code)
 }
+
+func (s *EffectorAdminApiSuite) deliverRows(processed bool) []effectors.DomainEvent {
+	var rows []effectors.DomainEvent
+	q := s.DB.Where("source = ? AND kind = ?", effectors.SourceEngine, effectors.DomainEventEffectDeliver)
+	if processed {
+		q = q.Where("processed_at IS NOT NULL")
+	} else {
+		q = q.Where("processed_at IS NULL")
+	}
+	s.Require().NoError(q.Find(&rows).Error)
+	return rows
+}
+
+// A redelivery's new generation is written with its delivery: when enqueuing it fails, the
+// outbox row stays for the dispatcher.
+func (s *EffectorAdminApiSuite) TestRedeliverIsDurable() {
+	agent, err := s.CreateAgent("notify")
+	s.Require().NoError(err)
+	rule := s.seedRule("r", *agent.ID)
+	e := s.activeEffect(rule, rule.Actions[0])
+
+	s.Require().Equal(http.StatusOK, s.do(http.MethodPost, "/api/effects/"+e.ID.String()+"/redeliver", nil).Code)
+	s.Len(s.deliverRows(true), 1, "enqueued: the row is processed")
+	s.Empty(s.deliverRows(false))
+
+	s.jobs.mu.Lock()
+	s.jobs.failDeliver = true
+	s.jobs.mu.Unlock()
+	rec := s.do(http.MethodPost, "/api/effects/"+e.ID.String()+"/redeliver", nil)
+	s.Require().Equal(http.StatusOK, rec.Code, rec.Body.String())
+	pending := s.deliverRows(false)
+	s.Require().Len(pending, 1)
+	s.Equal(e.ID, pending[0].SubjectID)
+	var payload effects.DeliverPayload
+	s.Require().NoError(json.Unmarshal(pending[0].Payload, &payload))
+	s.Equal(int64(3), payload.Generation)
+}
+
+func (s *EffectorAdminApiSuite) TestRuleEffectsArePaginated() {
+	agent, err := s.CreateAgent("notify")
+	s.Require().NoError(err)
+	rule := s.seedRule("r", *agent.ID)
+	for i := range 3 {
+		s.Require().NoError(s.DB.Create(&effectors.Effect{
+			RuleID: rule.ID, RuleActionID: rule.Actions[0].ID, AgentID: *agent.ID, EffectorAction: "notify-owner",
+			TargetIdentity: "slack-user:UP" + string(rune('A'+i)), State: effectors.EffectStateInactive,
+		}).Error)
+	}
+	rec := s.do(http.MethodGet, "/api/rules/"+rule.ID.String()+"/effects?page=2&limit=2", nil)
+	s.Require().Equal(http.StatusOK, rec.Code, rec.Body.String())
+	var page struct {
+		Data       []effectResponse `json:"data"`
+		Total      int64            `json:"total"`
+		Page       int              `json:"page"`
+		Limit      int              `json:"limit"`
+		TotalPages int              `json:"totalPages"`
+	}
+	s.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &page))
+	s.Len(page.Data, 1)
+	s.Equal(int64(3), page.Total)
+	s.Equal(2, page.Page)
+	s.Equal(2, page.TotalPages)
+	s.Equal(http.StatusBadRequest, s.do(http.MethodGet, "/api/rules/"+rule.ID.String()+"/effects?page=0", nil).Code)
+}

@@ -155,6 +155,25 @@ func TestUsesNow(t *testing.T) {
 	assert.False(t, c.UsesNow)
 }
 
+func TestDependsOnNow(t *testing.T) {
+	env := testEnv(t)
+	subject := sampleSubject() // not-satisfied
+	cases := []struct {
+		expr string
+		want bool
+	}{
+		{`subject.status == "not-satisfied"`, false},                                       // no now
+		{`subject.status == "not-satisfied" && now - subject.end > duration("1h")`, true},  // undetermined
+		{`subject.status == "satisfied" && now - subject.end > duration("1h")`, false},     // false whatever now is
+		{`subject.status == "not-satisfied" || now - subject.end > duration("1h")`, false}, // true whatever now is
+	}
+	for _, tc := range cases {
+		c, err := env.Compile(ExprWhen, tc.expr)
+		require.NoError(t, err, tc.expr)
+		assert.Equal(t, tc.want, c.DependsOnNow(subject), tc.expr)
+	}
+}
+
 func TestHasExpires(t *testing.T) {
 	c, err := testEnv(t).Compile(ExprWhen, `has(subject.expires)`)
 	require.NoError(t, err)

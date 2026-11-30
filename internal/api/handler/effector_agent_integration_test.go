@@ -35,6 +35,8 @@ type recordingEffectorJobs struct {
 	mu         sync.Mutex
 	verify     []uuid.UUID
 	deliveries []effectsDeliverCall
+	// failDeliver makes EnqueueEffectDeliver fail.
+	failDeliver bool
 }
 
 type effectsDeliverCall struct {
@@ -52,6 +54,9 @@ func (j *recordingEffectorJobs) EnqueueEffectorVerify(_ context.Context, agentID
 func (j *recordingEffectorJobs) EnqueueEffectDeliver(_ context.Context, effectID uuid.UUID, generation int64) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.failDeliver {
+		return errors.New("queue down")
+	}
 	j.deliveries = append(j.deliveries, effectsDeliverCall{effectID, generation})
 	return nil
 }
@@ -59,7 +64,7 @@ func (j *recordingEffectorJobs) EnqueueEffectDeliver(_ context.Context, effectID
 func (j *recordingEffectorJobs) reset() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.verify, j.deliveries = nil, nil
+	j.verify, j.deliveries, j.failDeliver = nil, nil, false
 }
 
 func (j *recordingEffectorJobs) verifyCount() int {

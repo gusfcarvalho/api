@@ -33854,7 +33854,7 @@ const docTemplate = `{
         },
         "/rules": {
             "get": {
-                "description": "Lists rules with their actions, newest first.",
+                "description": "Lists rules with their actions, newest first, paginated.",
                 "produces": [
                     "application/json"
                 ],
@@ -33874,13 +33874,31 @@ const docTemplate = `{
                         "description": "Only enabled (true) or disabled (false) rules",
                         "name": "enabled",
                         "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Page number (from 1)",
+                        "name": "page",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Page size (default 50, max 100)",
+                        "name": "limit",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/handler.GenericDataListResponse-handler_ruleResponse"
+                            "$ref": "#/definitions/service.ListResponse-handler_ruleResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.Error"
                         }
                     },
                     "401": {
@@ -34586,7 +34604,7 @@ const docTemplate = `{
         },
         "/rules/{id}/effects": {
             "get": {
-                "description": "The effects of a rule, one per (rule action, target): pending (inside for or delay), active, finished, or inactive, with their subjects.",
+                "description": "The effects of a rule, one per (rule action, target): pending (inside for or delay), active, finished, or inactive, with their subjects. Most recently changed first, paginated.",
                 "produces": [
                     "application/json"
                 ],
@@ -34607,13 +34625,25 @@ const docTemplate = `{
                         "description": "Only effects in this state",
                         "name": "state",
                         "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Page number (from 1)",
+                        "name": "page",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Page size (default 50, max 100)",
+                        "name": "limit",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/handler.GenericDataListResponse-handler_effectResponse"
+                            "$ref": "#/definitions/service.ListResponse-handler_effectResponse"
                         }
                     },
                     "400": {
@@ -39737,19 +39767,6 @@ const docTemplate = `{
                 "meta": {}
             }
         },
-        "handler.GenericDataListResponse-handler_effectResponse": {
-            "type": "object",
-            "properties": {
-                "data": {
-                    "description": "Items from the list response",
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/handler.effectResponse"
-                    }
-                },
-                "meta": {}
-            }
-        },
         "handler.GenericDataListResponse-handler_effectiveRole": {
             "type": "object",
             "properties": {
@@ -39849,19 +39866,6 @@ const docTemplate = `{
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/handler.riskScoreTimeseriesResponse"
-                    }
-                },
-                "meta": {}
-            }
-        },
-        "handler.GenericDataListResponse-handler_ruleResponse": {
-            "type": "object",
-            "properties": {
-                "data": {
-                    "description": "Items from the list response",
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/handler.ruleResponse"
                     }
                 },
                 "meta": {}
@@ -56092,6 +56096,29 @@ const docTemplate = `{
                 }
             }
         },
+        "service.ListResponse-handler_effectResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/handler.effectResponse"
+                    }
+                },
+                "limit": {
+                    "type": "integer"
+                },
+                "page": {
+                    "type": "integer"
+                },
+                "total": {
+                    "type": "integer"
+                },
+                "totalPages": {
+                    "type": "integer"
+                }
+            }
+        },
         "service.ListResponse-handler_riskResponse": {
             "type": "object",
             "properties": {
@@ -56122,6 +56149,29 @@ const docTemplate = `{
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/handler.riskScoreResponse"
+                    }
+                },
+                "limit": {
+                    "type": "integer"
+                },
+                "page": {
+                    "type": "integer"
+                },
+                "total": {
+                    "type": "integer"
+                },
+                "totalPages": {
+                    "type": "integer"
+                }
+            }
+        },
+        "service.ListResponse-handler_ruleResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/handler.ruleResponse"
                     }
                 },
                 "limit": {

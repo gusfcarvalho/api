@@ -47,10 +47,11 @@ All tables get the `ccf_` prefix used elsewhere. Every model goes into both Auto
 | Column | Type | Notes |
 | --- | --- | --- |
 | `id` | bigserial | Ordering |
-| `source` | text | `evidence` in phase 1 |
-| `kind` | text | `subject-changed` in phase 1 |
-| `subject_id` | uuid | Evidence stream UUID |
+| `source` | text | `evidence` in phase 1; `engine` for the engine's own jobs |
+| `kind` | text | `subject-changed`; for `engine`: `effect.tick`, `effect.deliver`, `rule.backfill` |
+| `subject_id` | uuid | Evidence stream UUID; for `engine`: the effect or rule |
 | `occurred_at` | timestamptz | |
+| `payload` | jsonb null | `engine` rows: the job's other arguments (`at`, `generation`, `rule_action_id`) |
 | `processed_at` | timestamptz null | Set by the dispatcher; index on `(processed_at) WHERE processed_at IS NULL` |
 
 ### `Rule` (`ccf_rules`)
@@ -90,6 +91,17 @@ Per (rule, subject) timing, so `for` is per subject.
 | `rule_id`, `subject_id` | uuid | Primary key |
 | `matched_since` | timestamptz | When `when` started holding |
 | `document` | jsonb | The subject document last evaluated (shown in previews and effects) |
+| `now_dependent` | bool | The result depends on `now` (partial evaluation undetermined): `rules.sweep` re-evaluates it |
+
+### `RuleSubjectWatch` (`ccf_rule_subject_watches`)
+
+Subjects that don't match a rule whose `when` references `now`, but whose result depends on
+it, so they may start matching without a write. `rules.sweep` re-evaluates them.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `rule_id`, `subject_id` | uuid | Primary key |
+| `updated_at` | timestamptz | |
 
 ### `Effect` (`ccf_effects`)
 
@@ -157,7 +169,15 @@ In `EvidenceService.Create`'s transaction (`internal/service/relational/evidence
 write `DomainEvent{source: evidence, kind: subject-changed, subject_id: stream UUID}` after the
 evidence row. The batch worker (`internal/service/worker/evidence_batch_worker.go`) goes
 through `Create` per item, so it gets this too. A chunk may write several rows for one
-stream; the dispatcher deduplicates.
+stream; the dispatcher deduplicates. Workflow evidence (`internal/workflow/evidence.go`)
+doesn't go through `Create`; it writes the same row in its own transaction.
+
+The engine's own jobs use the outbox too: every transaction that decides a tick, a delivery
+or a backfill (evaluation, tick, rule change, redeliver) writes a row with source `engine`,
+kind `effect.tick` / `effect.deliver` / `rule.backfill` and the job's arguments as `payload`.
+After commit it enqueues the jobs directly and marks the rows processed; if that fails (or
+the process dies), the dispatcher enqueues them. A new generation is never left without a
+durable delivery.
 
 ## Evaluation
 
@@ -165,8 +185,13 @@ stream; the dispatcher deduplicates.
 
 - River periodic job `domain-events.dispatch`, every 2s: in one transaction, select up to 500
   unprocessed rows `FOR UPDATE SKIP LOCKED`, group by (source, subject), enqueue one
-  `rules.evaluate-subject` job per distinct subject (River unique by args within 5s), and set
+  `rules.evaluate-subject` job per distinct subject, and the job of each `engine` row, and set
   `processed_at`.
+- `rules.evaluate-subject` is unique by args while available, scheduled, retryable or
+  running (River requires running), so a burst of changes is one queued evaluation. When the
+  duplicate is a **running** evaluation, which may have read the subject before the change,
+  the subject's newest row stays unprocessed and the next dispatch enqueues it. Up to 20
+  attempts.
 - `domain-events.prune` daily: delete processed rows older than 24h.
 
 ### `rules.evaluate-subject(source, subject_id)`
@@ -194,21 +219,30 @@ Per (rule action, target), in one transaction with `SELECT … FOR UPDATE` on th
   `finished → active` (`activated`). Every entry resets `repeat_count` to 0.
 - A subject **leaves** when it stops matching: `updated` while others remain, `cleared` when
   none do.
-- `repeat`: `effects.tick` at `last entry or repeat + repeat`. If `max_repeats` is reached, the
-  transition is `finished` instead of `repeated`.
+- `repeat`: `effects.tick` at `last entry or repeat + repeat`. The repeat that reaches
+  `max_repeats` is delivered as `finished` (with `repeat_count` = `max_repeats`) instead of
+  `repeated`; no more ticks.
+- Evaluations and backfills take a share lock on each rule row (`SELECT … FOR SHARE`) before
+  the subject lock, and only evaluate rules still enabled and not deleted. Disabling or
+  deleting a rule updates its row, so it serializes with them: no evaluation re-activates
+  effects of a rule after its disable or delete.
 - Each delivered transition: `generation + 1`, a history row, and an `effects.deliver` job.
 - Rule disabled: every non-inactive effect gets `disabled`; the rule isn't evaluated.
 - Rule action deleted or repointed: its effects get `removed` (on the old agent).
 
 ### Timers and backfill
 
-- `effects.tick(effect_id)` re-runs the state machine for that effect at a scheduled time.
+- `effects.tick(effect_id, at)` re-runs the state machine for that effect at a scheduled time
+  (rounded up to the second). A tick that runs before `at` snoozes until then rather than
+  re-scheduling an identical tick that uniqueness would drop.
 - `rules.backfill(rule_id)`: on rule create, enable, or trigger change, pages through every
   evidence stream (500 per page) and runs step 2 onwards. Rule action create/change runs the
   same for that action only.
-- `rules.sweep` every minute: for rules whose `when` references `now`, re-evaluate subjects
-  whose partial evaluation (with `now` unknown) was undetermined. Phase 1 keeps the
-  undetermined set in `RuleSubjectMatch` (flag `now_dependent`).
+- `rules.sweep` every minute, on its own `rules-sweep` queue (one worker): for rules whose
+  `when` references `now`, re-evaluate (against those rules only) subjects whose partial
+  evaluation with `now` unknown was undetermined: matches flagged `now_dependent` in
+  `RuleSubjectMatch`, and subjects that don't match yet in `RuleSubjectWatch`. Rules with a
+  queued or running `rules.backfill` are skipped.
 
 ## Delivery
 
@@ -255,9 +289,9 @@ All on the existing strict agent JWT middleware (as config sync), guarded by `ag
 | `GET /api/effector-actions` | `rule:read` |
 | `GET /api/rules/sources` | `rule:read` |
 | `POST /api/rules/preview` | `rule:read` |
-| `GET`, `POST /api/rules`; `GET`, `PUT`, `DELETE /api/rules/{id}`; `PUT /api/rules/{id}/enabled` | `rule:read` / `rule:create` / `rule:update` / `rule:delete` |
+| `GET` (paginated: `page`, `limit`), `POST /api/rules`; `GET`, `PUT`, `DELETE /api/rules/{id}`; `PUT /api/rules/{id}/enabled` | `rule:read` / `rule:create` / `rule:update` / `rule:delete` |
 | `POST /api/rules/{id}/actions`; `GET`, `PUT`, `DELETE /api/rules/{id}/actions/{actionId}` | `rule:update` |
-| `GET /api/rules/{id}/effects`, `GET /api/effects/{id}`, `…/history`, `…/deliveries` | `rule:read` |
+| `GET /api/rules/{id}/effects` (paginated: `page`, `limit`), `GET /api/effects/{id}`, `…/history`, `…/deliveries` | `rule:read` |
 | `POST /api/effects/{id}/redeliver` | `rule:update` |
 
 Create and update also require type-level `read` on the source's authz resource (`evidence`).

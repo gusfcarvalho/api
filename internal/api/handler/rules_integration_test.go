@@ -280,6 +280,26 @@ func (suite *RulesApiIntegrationSuite) TestCreateAndGet() {
 	suite.Empty(listed.Data)
 }
 
+func (suite *RulesApiIntegrationSuite) TestListIsPaginated() {
+	for range 3 {
+		rec := suite.do("POST", "/api/rules", suite.validRule())
+		suite.Require().Equal(201, rec.Code, rec.Body.String())
+	}
+	rec := suite.do("GET", "/api/rules?page=1&limit=2", nil)
+	suite.Require().Equal(200, rec.Code, rec.Body.String())
+	var page struct {
+		Data  []ruleResponse `json:"data"`
+		Total int64          `json:"total"`
+		Limit int            `json:"limit"`
+	}
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &page))
+	suite.Len(page.Data, 2)
+	suite.Equal(int64(3), page.Total)
+	suite.Equal(2, page.Limit)
+	suite.NotEmpty(page.Data[0].Actions, "actions are loaded for the page")
+	suite.Equal(400, suite.do("GET", "/api/rules?limit=x", nil).Code)
+}
+
 func (suite *RulesApiIntegrationSuite) TestCreateDisabledDoesNotEvaluate() {
 	body := suite.validRule()
 	body["enabled"] = false

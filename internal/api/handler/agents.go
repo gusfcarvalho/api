@@ -20,6 +20,7 @@ import (
 	"github.com/labstack/echo/v5"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type AgentHandler struct {
@@ -242,6 +243,20 @@ func (h *AgentHandler) DeleteAgent(ctx *echo.Context) error {
 	if err := h.db.WithContext(reqCtx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now().UTC()
 
+		// Lock the rules first, in id order as evaluations share-lock them, so an evaluation
+		// running meanwhile can't deadlock with this delete over the rules and their effects.
+		if len(used) > 0 {
+			ids := make([]uuid.UUID, 0, len(used))
+			for _, ref := range used {
+				ids = append(ids, ref.ID)
+			}
+			var locked []uuid.UUID
+			if err := tx.Model(&effectors.Rule{}).Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("id IN ?", ids).Order("id").Pluck("id", &locked).Error; err != nil {
+				return err
+			}
+		}
+
 		// The agent's own effects are dropped first, so deleting its rules clears only their
 		// effects on other agents.
 		if err := effector.DeleteAgentEffector(tx, *agent.ID); err != nil {
@@ -287,7 +302,8 @@ func (h *AgentHandler) DeleteAgent(ctx *echo.Context) error {
 	}
 	for _, after := range afters {
 		if err := after(reqCtx); err != nil {
-			h.sugar.Errorw("Failed to enqueue the effects of deleted rules", "agentID", *agent.ID, "error", err)
+			// Written to the outbox with the deletion; the dispatcher enqueues them.
+			h.sugar.Warnw("Enqueuing the effects of deleted rules failed; the outbox dispatcher will", "agentID", *agent.ID, "error", err)
 		}
 	}
 	return ctx.NoContent(http.StatusNoContent)

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/compliance-framework/api/internal/service/effector"
 	"github.com/compliance-framework/api/internal/service/effects"
 	"github.com/compliance-framework/api/internal/service/outbox"
+	"github.com/compliance-framework/api/internal/service/relational/effectors"
 	"github.com/compliance-framework/api/internal/service/rules"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -21,10 +23,12 @@ import (
 	"gorm.io/gorm"
 )
 
-// Queues of the effector rule engine.
+// Queues of the effector rule engine. The now sweep has its own queue, so a long sweep
+// doesn't hold up evaluations of changed subjects.
 const (
-	RulesQueue   = "rules"
-	EffectsQueue = "effects"
+	RulesQueue      = "rules"
+	EffectsQueue    = "effects"
+	RulesSweepQueue = "rules-sweep"
 )
 
 // Job kinds of the outbox.
@@ -51,9 +55,68 @@ type DomainEventsPruneArgs struct{}
 // Kind implements river.JobArgs.
 func (DomainEventsPruneArgs) Kind() string { return JobKindDomainEventsPrune }
 
-// evaluateSubjectInsertOpts are the insert options of a rules.evaluate-subject job.
+// evaluateSubjectMaxAttempts gives a subject's evaluation about a day of River's default
+// backoff before it's discarded.
+const evaluateSubjectMaxAttempts = 20
+
+// evaluateSubjectInsertOpts are the insert options of a rules.evaluate-subject job: unique
+// by (source, subject) while queued, so a burst of changes to one subject is one
+// evaluation. River requires running in the unique states; a change that arrives while the
+// evaluation runs stays in the outbox until it can be enqueued (see dispatch).
 func evaluateSubjectInsertOpts() *river.InsertOpts {
+	return &river.InsertOpts{Queue: RulesQueue, MaxAttempts: evaluateSubjectMaxAttempts,
+		UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{
+			rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning,
+			rivertype.JobStateRetryable, rivertype.JobStateScheduled,
+		}}}
+}
+
+// tickInsertOpts schedules effects.tick at `at`; one per (effect, time).
+func tickInsertOpts(at time.Time) *river.InsertOpts {
+	return &river.InsertOpts{Queue: EffectsQueue, MaxAttempts: 10, ScheduledAt: at,
+		UniqueOpts: river.UniqueOpts{ByArgs: true}}
+}
+
+// deliverMaxAttempts is above the attempts 24h of capped backoff takes (about 35); the 24h
+// limit is what gives up.
+const deliverMaxAttempts = 50
+
+// deliverInsertOpts: one effects.deliver per (effect, generation).
+func deliverInsertOpts() *river.InsertOpts {
+	return &river.InsertOpts{Queue: EffectsQueue, MaxAttempts: deliverMaxAttempts,
+		UniqueOpts: river.UniqueOpts{ByArgs: true}}
+}
+
+// backfillInsertOpts are the insert options of a rules.backfill job.
+func backfillInsertOpts() *river.InsertOpts {
 	return &river.InsertOpts{Queue: RulesQueue, MaxAttempts: 5}
+}
+
+// engineJobParams turns an outbox job row into its River job.
+func engineJobParams(j outbox.Job) (river.InsertManyParams, error) {
+	switch j.Kind {
+	case effectors.DomainEventEffectTick:
+		var p effects.TickPayload
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return river.InsertManyParams{}, fmt.Errorf("tick payload: %w", err)
+		}
+		return river.InsertManyParams{Args: effects.TickArgs{EffectID: j.SubjectID, At: p.At}, InsertOpts: tickInsertOpts(p.At)}, nil
+	case effectors.DomainEventEffectDeliver:
+		var p effects.DeliverPayload
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			return river.InsertManyParams{}, fmt.Errorf("deliver payload: %w", err)
+		}
+		return river.InsertManyParams{Args: effects.DeliverArgs{EffectID: j.SubjectID, Generation: p.Generation}, InsertOpts: deliverInsertOpts()}, nil
+	case effectors.DomainEventRuleBackfill:
+		var p effects.BackfillPayload
+		if len(j.Payload) > 0 {
+			if err := json.Unmarshal(j.Payload, &p); err != nil {
+				return river.InsertManyParams{}, fmt.Errorf("backfill payload: %w", err)
+			}
+		}
+		return river.InsertManyParams{Args: rules.BackfillArgs{RuleID: j.SubjectID, RuleActionID: p.RuleActionID}, InsertOpts: backfillInsertOpts()}, nil
+	}
+	return river.InsertManyParams{}, fmt.Errorf("unknown engine job %q", j.Kind)
 }
 
 // txInserter inserts jobs inside a pgx transaction (river.Client.InsertManyTx).
@@ -94,16 +157,8 @@ func (w *DomainEventsDispatchWorker) Work(ctx context.Context, _ *river.Job[Doma
 		}
 		client = fromCtx
 	}
-	enqueue := func(ctx context.Context, tx pgx.Tx, subjects []outbox.Subject) error {
-		params := make([]river.InsertManyParams, 0, len(subjects))
-		for _, s := range subjects {
-			params = append(params, river.InsertManyParams{
-				Args:       rules.EvaluateSubjectArgs{Source: s.Source, SubjectID: s.SubjectID},
-				InsertOpts: evaluateSubjectInsertOpts(),
-			})
-		}
-		_, err := client.InsertManyTx(ctx, tx, params)
-		return err
+	enqueue := func(ctx context.Context, tx pgx.Tx, batch outbox.Batch) ([]int64, error) {
+		return dispatchBatch(ctx, client, tx, batch, w.logger)
 	}
 	for range maxDispatchBatches {
 		n, err := w.dispatchOnce(ctx, enqueue)
@@ -115,6 +170,48 @@ func (w *DomainEventsDispatchWorker) Work(ctx context.Context, _ *river.Job[Doma
 		}
 	}
 	return nil
+}
+
+// dispatchBatch inserts the batch's jobs in the dispatch transaction. A subject whose
+// evaluation is already running keeps its newest outbox row, since that evaluation may have
+// read the subject before the change; queued duplicates are fine (they read it later). An
+// engine job row with a bad payload is logged and dropped.
+func dispatchBatch(ctx context.Context, client txInserter, tx pgx.Tx, batch outbox.Batch, logger *zap.SugaredLogger) ([]int64, error) {
+	params := make([]river.InsertManyParams, 0, len(batch.Subjects)+len(batch.Jobs))
+	for _, s := range batch.Subjects {
+		params = append(params, river.InsertManyParams{
+			Args:       rules.EvaluateSubjectArgs{Source: s.Source, SubjectID: s.SubjectID},
+			InsertOpts: evaluateSubjectInsertOpts(),
+		})
+	}
+	for _, j := range batch.Jobs {
+		p, err := engineJobParams(j)
+		if err != nil {
+			if logger != nil {
+				logger.Errorw("Dropping an engine job with a bad outbox row", "event_id", j.EventID, "kind", j.Kind, "error", err)
+			}
+			continue
+		}
+		params = append(params, p)
+	}
+	if len(params) == 0 {
+		return nil, nil
+	}
+	results, err := client.InsertManyTx(ctx, tx, params)
+	if err != nil {
+		return nil, err
+	}
+	var keep []int64
+	for i, s := range batch.Subjects {
+		if i >= len(results) || results[i] == nil {
+			continue
+		}
+		r := results[i]
+		if r.UniqueSkippedAsDuplicate && r.Job != nil && r.Job.State == rivertype.JobStateRunning {
+			keep = append(keep, s.LastEventID)
+		}
+	}
+	return keep, nil
 }
 
 func (w *DomainEventsDispatchWorker) dispatchOnce(ctx context.Context, enqueue outbox.EnqueueFunc) (int, error) {
@@ -201,7 +298,7 @@ func (w *EffectsPruneWorker) Work(ctx context.Context, _ *river.Job[EffectsPrune
 	}
 	if res != (effects.PruneResult{}) {
 		w.logger.Infow("Pruned effector data", "history", res.History, "deliveries", res.Deliveries,
-			"domain_events", res.DomainEvents, "rules", res.Rules, "rule_actions", res.RuleActions)
+			"domain_events", res.DomainEvents, "rules", res.Rules, "rule_actions", res.RuleActions, "effects", res.Effects)
 	}
 	return nil
 }
@@ -212,33 +309,53 @@ type RulesSweepArgs struct{}
 // Kind implements river.JobArgs.
 func (RulesSweepArgs) Kind() string { return JobKindRulesSweep }
 
-// RulesSweepWorker re-evaluates rules whose `when` references now (their result can change
-// without a write) by enqueuing a backfill of each, at most one per rule per interval.
+// RulesSweepWorker re-evaluates, on its own queue, the subjects whose result depends on now
+// (now-dependent matches and watched subjects of rules whose `when` references now),
+// skipping rules a backfill is about to evaluate or is evaluating.
 type RulesSweepWorker struct {
 	river.WorkerDefaults[RulesSweepArgs]
 	engine *effects.Engine
+	db     *gorm.DB
+	logger *zap.SugaredLogger
+}
+
+// Timeout bounds one sweep.
+func (w *RulesSweepWorker) Timeout(*river.Job[RulesSweepArgs]) time.Duration {
+	return 10 * time.Minute
 }
 
 // Work implements river.Worker.
 func (w *RulesSweepWorker) Work(ctx context.Context, _ *river.Job[RulesSweepArgs]) error {
-	ids, err := w.engine.NowDependentRules(ctx)
-	if err != nil || len(ids) == 0 {
+	skip, err := activeBackfillRules(ctx, w.db)
+	if err != nil {
 		return err
 	}
-	client, err := river.ClientFromContextSafely[pgx.Tx](ctx)
+	res, err := w.engine.Sweep(ctx, skip)
 	if err != nil {
-		return fmt.Errorf("rules sweep: %w", err)
+		return err
 	}
-	params := make([]river.InsertManyParams, 0, len(ids))
-	for _, id := range ids {
-		params = append(params, river.InsertManyParams{
-			Args: rules.BackfillArgs{RuleID: id},
-			InsertOpts: &river.InsertOpts{Queue: RulesQueue, MaxAttempts: 5,
-				UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: rulesSweepInterval}},
-		})
+	if res.Subjects > 0 && w.logger != nil {
+		w.logger.Debugw("Swept now-dependent subjects", "rules", res.Rules, "subjects", res.Subjects)
 	}
-	_, err = client.InsertMany(ctx, params)
-	return err
+	return nil
+}
+
+// activeBackfillRules returns the rules with a rules.backfill job queued or running.
+func activeBackfillRules(ctx context.Context, db *gorm.DB) (map[uuid.UUID]struct{}, error) {
+	var ids []string
+	if err := db.WithContext(ctx).Raw(`
+		SELECT DISTINCT args->>'rule_id' FROM river_job
+		WHERE kind = ? AND state IN ('available', 'pending', 'running', 'retryable', 'scheduled')`,
+		rules.JobKindBackfill).Scan(&ids).Error; err != nil {
+		return nil, fmt.Errorf("list running backfills: %w", err)
+	}
+	out := map[uuid.UUID]struct{}{}
+	for _, s := range ids {
+		if id, err := uuid.Parse(s); err == nil {
+			out[id] = struct{}{}
+		}
+	}
+	return out, nil
 }
 
 // domainEventsPeriodicJobs dispatches the outbox every 2s, prunes effector data hourly and
@@ -267,7 +384,8 @@ func domainEventsPeriodicJobs() []*river.PeriodicJob {
 		river.NewPeriodicJob(
 			river.PeriodicInterval(rulesSweepInterval),
 			func() (river.JobArgs, *river.InsertOpts) {
-				return RulesSweepArgs{}, &river.InsertOpts{Queue: RulesQueue, MaxAttempts: 1}
+				return RulesSweepArgs{}, &river.InsertOpts{Queue: RulesSweepQueue, MaxAttempts: 1,
+					UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: rulesSweepInterval}}
 			},
 			&river.PeriodicJobOpts{RunOnStart: false},
 		),
@@ -307,9 +425,22 @@ type EffectsTickWorker struct {
 	engine *effects.Engine
 }
 
-// Work implements river.Worker.
+// Work implements river.Worker. A tick that runs before its time (River's scheduler or a
+// clock ahead of ours) snoozes until then: run early, it would find nothing due and
+// re-schedule itself with the same args, which uniqueness drops while this job exists.
 func (w *EffectsTickWorker) Work(ctx context.Context, job *river.Job[effects.TickArgs]) error {
+	if wait := tickWait(job.Args.At, time.Now()); wait > 0 {
+		return river.JobSnooze(wait)
+	}
 	return w.engine.Tick(ctx, job.Args.EffectID)
+}
+
+// tickWait is how long a tick due at `at` has to wait at now (0 when due).
+func tickWait(at, now time.Time) time.Duration {
+	if d := at.Sub(now); d > 0 {
+		return d
+	}
+	return 0
 }
 
 // EffectsDeliverWorker delivers one generation of an effect to its agent
@@ -393,22 +524,12 @@ func (s *riverEffectScheduler) insert(ctx context.Context, args river.JobArgs, o
 
 // EnqueueTick schedules effects.tick at `at`; one per (effect, time).
 func (s *riverEffectScheduler) EnqueueTick(ctx context.Context, effectID uuid.UUID, at time.Time) error {
-	return s.insert(ctx, effects.TickArgs{EffectID: effectID, At: at}, &river.InsertOpts{
-		Queue: EffectsQueue, MaxAttempts: 10, ScheduledAt: at,
-		UniqueOpts: river.UniqueOpts{ByArgs: true},
-	})
+	return s.insert(ctx, effects.TickArgs{EffectID: effectID, At: at}, tickInsertOpts(at))
 }
-
-// deliverMaxAttempts is above the attempts 24h of capped backoff takes (about 35); the 24h
-// limit is what gives up.
-const deliverMaxAttempts = 50
 
 // EnqueueDeliver enqueues effects.deliver for one generation; one per (effect, generation).
 func (s *riverEffectScheduler) EnqueueDeliver(ctx context.Context, effectID uuid.UUID, generation int64) error {
-	return s.insert(ctx, effects.DeliverArgs{EffectID: effectID, Generation: generation}, &river.InsertOpts{
-		Queue: EffectsQueue, MaxAttempts: deliverMaxAttempts,
-		UniqueOpts: river.UniqueOpts{ByArgs: true},
-	})
+	return s.insert(ctx, effects.DeliverArgs{EffectID: effectID, Generation: generation}, deliverInsertOpts())
 }
 
 // EnqueueEffectorVerify enqueues effector.verify for an agent; at most one per agent per
@@ -427,7 +548,7 @@ func (s *riverEffectScheduler) EnqueueEffectDeliver(ctx context.Context, effectI
 
 // EnqueueBackfill enqueues rules.backfill for a rule or one action.
 func (s *riverEffectScheduler) EnqueueBackfill(ctx context.Context, ruleID uuid.UUID, actionID *uuid.UUID) error {
-	return s.insert(ctx, rules.BackfillArgs{RuleID: ruleID, RuleActionID: actionID}, &river.InsertOpts{Queue: RulesQueue, MaxAttempts: 5})
+	return s.insert(ctx, rules.BackfillArgs{RuleID: ruleID, RuleActionID: actionID}, backfillInsertOpts())
 }
 
 // effectorsEnabled reports whether the rule engine runs: effectors are on (a signing key).
@@ -453,7 +574,7 @@ func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.
 	river.AddWorker(workers, NewDomainEventsDispatchWorker(pool, logger))
 	river.AddWorker(workers, NewDomainEventsPruneWorker(db, logger))
 	river.AddWorker(workers, NewEffectsPruneWorker(db, logger))
-	river.AddWorker(workers, &RulesSweepWorker{engine: engine})
+	river.AddWorker(workers, &RulesSweepWorker{engine: engine, db: db, logger: logger})
 	river.AddWorker(workers, &RulesEvaluateSubjectWorker{engine: engine})
 	river.AddWorker(workers, &RulesBackfillWorker{engine: engine})
 	river.AddWorker(workers, &EffectsTickWorker{engine: engine})
@@ -466,6 +587,7 @@ func registerEffectorWorkers(workers *river.Workers, db *gorm.DB, pool *pgxpool.
 func addEffectorQueues(riverConfig *river.Config) {
 	riverConfig.Queues[RulesQueue] = river.QueueConfig{MaxWorkers: 5}
 	riverConfig.Queues[EffectsQueue] = river.QueueConfig{MaxWorkers: 10}
+	riverConfig.Queues[RulesSweepQueue] = river.QueueConfig{MaxWorkers: 1}
 }
 
 // EffectsEngine is the rule lifecycle the API applies rule changes through, or nil when

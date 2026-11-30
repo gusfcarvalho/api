@@ -457,7 +457,7 @@ func createStepTransitionService(db *gorm.DB, logger *zap.SugaredLogger, config 
 	assignmentService := workflow.NewAssignmentService(roleAssignmentService, stepExecService, db, logger, notificationEnqueuer)
 
 	// Create evidence integration for step evidence storage
-	evidenceIntegration := workflow.NewEvidenceIntegration(db, logger)
+	evidenceIntegration := workflow.NewEvidenceIntegration(db, logger).WithDomainEvents(config.EffectorDomainEvents())
 	if evidenceService == nil {
 		evidenceService = evidencesvc.NewEvidenceService(db, logger, config, nil)
 	}

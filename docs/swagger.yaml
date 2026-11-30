@@ -1163,15 +1163,6 @@ definitions:
         type: array
       meta: {}
     type: object
-  handler.GenericDataListResponse-handler_effectResponse:
-    properties:
-      data:
-        description: Items from the list response
-        items:
-          $ref: '#/definitions/handler.effectResponse'
-        type: array
-      meta: {}
-    type: object
   handler.GenericDataListResponse-handler_effectiveRole:
     properties:
       data:
@@ -1241,15 +1232,6 @@ definitions:
         description: Items from the list response
         items:
           $ref: '#/definitions/handler.riskScoreTimeseriesResponse'
-        type: array
-      meta: {}
-    type: object
-  handler.GenericDataListResponse-handler_ruleResponse:
-    properties:
-      data:
-        description: Items from the list response
-        items:
-          $ref: '#/definitions/handler.ruleResponse'
         type: array
       meta: {}
     type: object
@@ -12022,6 +12004,21 @@ definitions:
       totalPages:
         type: integer
     type: object
+  service.ListResponse-handler_effectResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/handler.effectResponse'
+        type: array
+      limit:
+        type: integer
+      page:
+        type: integer
+      total:
+        type: integer
+      totalPages:
+        type: integer
+    type: object
   service.ListResponse-handler_riskResponse:
     properties:
       data:
@@ -12042,6 +12039,21 @@ definitions:
       data:
         items:
           $ref: '#/definitions/handler.riskScoreResponse'
+        type: array
+      limit:
+        type: integer
+      page:
+        type: integer
+      total:
+        type: integer
+      totalPages:
+        type: integer
+    type: object
+  service.ListResponse-handler_ruleResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/handler.ruleResponse'
         type: array
       limit:
         type: integer
@@ -36907,7 +36919,7 @@ paths:
       - Risks
   /rules:
     get:
-      description: Lists rules with their actions, newest first.
+      description: Lists rules with their actions, newest first, paginated.
       parameters:
       - description: Only rules over this source
         in: query
@@ -36917,13 +36929,25 @@ paths:
         in: query
         name: enabled
         type: boolean
+      - description: Page number (from 1)
+        in: query
+        name: page
+        type: integer
+      - description: Page size (default 50, max 100)
+        in: query
+        name: limit
+        type: integer
       produces:
       - application/json
       responses:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/handler.GenericDataListResponse-handler_ruleResponse'
+            $ref: '#/definitions/service.ListResponse-handler_ruleResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.Error'
         "401":
           description: Unauthorized
           schema:
@@ -37326,7 +37350,8 @@ paths:
   /rules/{id}/effects:
     get:
       description: 'The effects of a rule, one per (rule action, target): pending
-        (inside for or delay), active, finished, or inactive, with their subjects.'
+        (inside for or delay), active, finished, or inactive, with their subjects.
+        Most recently changed first, paginated.'
       parameters:
       - description: Rule ID
         in: path
@@ -37337,13 +37362,21 @@ paths:
         in: query
         name: state
         type: string
+      - description: Page number (from 1)
+        in: query
+        name: page
+        type: integer
+      - description: Page size (default 50, max 100)
+        in: query
+        name: limit
+        type: integer
       produces:
       - application/json
       responses:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/handler.GenericDataListResponse-handler_effectResponse'
+            $ref: '#/definitions/service.ListResponse-handler_effectResponse'
         "400":
           description: Bad Request
           schema:

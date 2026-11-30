@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/compliance-framework/api/internal/service/outbox"
 	"github.com/compliance-framework/api/internal/service/relational/effectors"
 	"github.com/google/uuid"
 	"gorm.io/datatypes"
@@ -42,18 +43,23 @@ type DeliverArgs struct {
 func (DeliverArgs) Kind() string { return JobKindDeliver }
 
 // Scheduler enqueues the engine's jobs. It's called after the transaction that decided them
-// commits.
+// commits; that transaction also wrote them to the outbox (Outcome.Persist), so a failure
+// here only delays them until the dispatcher runs.
 type Scheduler interface {
 	EnqueueTick(ctx context.Context, effectID uuid.UUID, at time.Time) error
 	EnqueueDeliver(ctx context.Context, effectID uuid.UUID, generation int64) error
 	EnqueueBackfill(ctx context.Context, ruleID uuid.UUID, actionID *uuid.UUID) error
 }
 
-// Outcome collects the jobs a transaction decided on, to enqueue once it commits.
+// Outcome collects the jobs a transaction decided on. Persist writes them to the outbox in
+// that transaction; Flush enqueues them once it commits.
 type Outcome struct {
 	Ticks      []TickArgs
 	Deliveries []DeliverArgs
 	Backfills  []BackfillRequest
+
+	// persisted are the outbox rows Persist wrote.
+	persisted []int64
 }
 
 // BackfillRequest asks for a rule (or one action) to be evaluated against every subject.
@@ -62,29 +68,111 @@ type BackfillRequest struct {
 	ActionID *uuid.UUID
 }
 
+// Outbox payloads of the engine's job rows.
+type (
+	// TickPayload is the payload of an effect.tick row.
+	TickPayload struct {
+		At time.Time `json:"at"`
+	}
+	// DeliverPayload is the payload of an effect.deliver row.
+	DeliverPayload struct {
+		Generation int64 `json:"generation"`
+	}
+	// BackfillPayload is the payload of a rule.backfill row.
+	BackfillPayload struct {
+		RuleActionID *uuid.UUID `json:"rule_action_id,omitempty"`
+	}
+)
+
+// tickAt rounds a tick time up to the next whole second: ticks are unique by (effect, at),
+// and a coarser time keeps a re-scheduled tick from differing from the one it replaces by
+// sub-second noise.
+func tickAt(at time.Time) time.Time {
+	at = at.UTC()
+	if r := at.Truncate(time.Second); r.Before(at) {
+		return r.Add(time.Second)
+	}
+	return at
+}
+
 func (o *Outcome) tick(effectID uuid.UUID, at time.Time) {
-	o.Ticks = append(o.Ticks, TickArgs{EffectID: effectID, At: at.UTC().Truncate(time.Millisecond)})
+	o.Ticks = append(o.Ticks, TickArgs{EffectID: effectID, At: tickAt(at)})
 }
 
 func (o *Outcome) deliver(effectID uuid.UUID, generation int64) {
 	o.Deliveries = append(o.Deliveries, DeliverArgs{EffectID: effectID, Generation: generation})
 }
 
-// Flush enqueues everything collected. Ticks are deduplicated per effect (the earliest wins;
-// a tick re-schedules the next one).
-func (o *Outcome) Flush(ctx context.Context, s Scheduler) error {
-	if o == nil || s == nil {
-		return nil
-	}
+// earliestTicks deduplicates ticks per effect: the earliest wins (a tick re-schedules the
+// next one).
+func (o *Outcome) earliestTicks() []TickArgs {
 	earliest := map[uuid.UUID]time.Time{}
+	var order []uuid.UUID
 	for _, t := range o.Ticks {
-		if at, ok := earliest[t.EffectID]; !ok || t.At.Before(at) {
+		at, ok := earliest[t.EffectID]
+		if !ok {
+			order = append(order, t.EffectID)
+		}
+		if !ok || t.At.Before(at) {
 			earliest[t.EffectID] = t.At
 		}
 	}
+	out := make([]TickArgs, 0, len(order))
+	for _, id := range order {
+		out = append(out, TickArgs{EffectID: id, At: earliest[id]})
+	}
+	return out
+}
+
+// Empty reports whether there is nothing to enqueue.
+func (o *Outcome) Empty() bool {
+	return o == nil || len(o.Ticks)+len(o.Deliveries)+len(o.Backfills) == 0
+}
+
+// Persist writes every job to the outbox inside tx (the transaction that decided them), so
+// none is lost if the process dies or the enqueue fails after commit: the dispatcher turns
+// what Flush didn't enqueue into jobs.
+func (o *Outcome) Persist(tx *gorm.DB, now time.Time) error {
+	if o.Empty() {
+		return nil
+	}
+	o.persisted = o.persisted[:0]
+	write := func(kind string, subjectID uuid.UUID, payload any) error {
+		id, err := outbox.WriteJob(tx, kind, subjectID, payload, now)
+		if err != nil {
+			return err
+		}
+		o.persisted = append(o.persisted, id)
+		return nil
+	}
+	for _, t := range o.earliestTicks() {
+		if err := write(effectors.DomainEventEffectTick, t.EffectID, TickPayload{At: t.At}); err != nil {
+			return err
+		}
+	}
+	for _, d := range o.Deliveries {
+		if err := write(effectors.DomainEventEffectDeliver, d.EffectID, DeliverPayload{Generation: d.Generation}); err != nil {
+			return err
+		}
+	}
+	for _, b := range o.Backfills {
+		if err := write(effectors.DomainEventRuleBackfill, b.RuleID, BackfillPayload{RuleActionID: b.ActionID}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Flush enqueues everything collected, after the transaction that persisted it committed,
+// and marks the outbox rows processed when every job was enqueued. On failure the rows stay
+// for the dispatcher, so the error is only worth logging.
+func (o *Outcome) Flush(ctx context.Context, db *gorm.DB, s Scheduler) error {
+	if o.Empty() || s == nil {
+		return nil
+	}
 	var errs []error
-	for id, at := range earliest {
-		if err := s.EnqueueTick(ctx, id, at); err != nil {
+	for _, t := range o.earliestTicks() {
+		if err := s.EnqueueTick(ctx, t.EffectID, t.At); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -99,7 +187,19 @@ func (o *Outcome) Flush(ctx context.Context, s Scheduler) error {
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("enqueue effect jobs: %v", errs)
+		return fmt.Errorf("enqueue effect jobs (the dispatcher will): %v", errs)
+	}
+	return o.Enqueued(ctx, db)
+}
+
+// Enqueued marks the outbox rows Persist wrote processed, once every job was enqueued
+// another way (Flush, or a caller enqueuing them itself).
+func (o *Outcome) Enqueued(ctx context.Context, db *gorm.DB) error {
+	if o == nil || db == nil {
+		return nil
+	}
+	if err := outbox.MarkProcessed(ctx, db, o.persisted, time.Now()); err != nil {
+		return fmt.Errorf("mark effect jobs enqueued: %w", err)
 	}
 	return nil
 }
@@ -137,33 +237,25 @@ func (m *Machine) ReconcileSubject(rule *effectors.Rule, action *effectors.RuleA
 	for _, t := range targets {
 		want[t] = true
 	}
-	if len(targets) > 0 {
-		rows := make([]effectors.Effect, 0, len(targets))
-		for _, t := range targets {
-			rows = append(rows, effectors.Effect{
-				ID: uuid.New(), RuleID: rule.ID, RuleActionID: action.ID, AgentID: action.AgentID,
-				EffectorAction: action.EffectorAction, TargetIdentity: t, State: effectors.EffectStateInactive,
-			})
-		}
-		if err := m.tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
-			return fmt.Errorf("create effects: %w", err)
-		}
-	}
-
 	ids := map[uuid.UUID]struct{}{}
 	for _, c := range current {
 		ids[c.EffectID] = struct{}{}
 	}
-	var wanted []uuid.UUID
-	if len(targets) > 0 {
-		if err := m.tx.Model(&effectors.Effect{}).
-			Where("rule_action_id = ? AND agent_id = ? AND effector_action = ? AND target_identity IN ?", action.ID, action.AgentID, action.EffectorAction, targets).
-			Pluck("id", &wanted).Error; err != nil {
-			return fmt.Errorf("find effects: %w", err)
+	// Create or find each target's effect. The no-op update on conflict locks an existing
+	// row until commit, so retention can't prune it between here and the subject joining.
+	for _, t := range targets {
+		var row struct{ ID uuid.UUID }
+		if err := m.tx.Raw(`
+			INSERT INTO ccf_effects (id, rule_id, rule_action_id, agent_id, effector_action, target_identity, state, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (rule_action_id, agent_id, effector_action, target_identity)
+			DO UPDATE SET target_identity = EXCLUDED.target_identity
+			RETURNING id`,
+			uuid.New(), rule.ID, action.ID, action.AgentID, action.EffectorAction, t, effectors.EffectStateInactive, m.now, m.now,
+		).Scan(&row).Error; err != nil {
+			return fmt.Errorf("create effect: %w", err)
 		}
-	}
-	for _, id := range wanted {
-		ids[id] = struct{}{}
+		ids[row.ID] = struct{}{}
 	}
 	if len(ids) == 0 {
 		return nil
@@ -294,13 +386,14 @@ func (m *Machine) Settle(e *effectors.Effect, rule *effectors.Rule, action *effe
 				e.LastRepeatAt, e.RepeatCount = &now, 0
 			}
 		case repeat > 0 && e.LastRepeatAt != nil && !m.now.Before(e.LastRepeatAt.Add(repeat)):
+			// The Nth (last) repeat is itself delivered as finished, with repeat-count N.
 			now := m.now
+			e.RepeatCount++
 			if action.MaxRepeats > 0 && e.RepeatCount >= action.MaxRepeats {
 				transition = TransitionFinished
 				e.State = effectors.EffectStateFinished
 			} else {
 				transition = TransitionRepeated
-				e.RepeatCount++
 			}
 			e.LastRepeatAt = &now
 		}

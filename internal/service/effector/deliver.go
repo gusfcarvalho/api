@@ -14,6 +14,7 @@ import (
 	"github.com/compliance-framework/api/internal/service/effects"
 	"github.com/compliance-framework/api/internal/service/relational"
 	"github.com/compliance-framework/api/internal/service/relational/effectors"
+	"github.com/compliance-framework/api/internal/service/rules"
 	"github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -180,15 +181,63 @@ func (d *Deliverer) Deliver(ctx context.Context, effectID uuid.UUID, generation 
 			log.Warnw("Failed to mark the rule action degraded", "error", err)
 		}
 		return Outcome{Next: Done}
-	case code == http.StatusUnauthorized, code == http.StatusForbidden:
-		log.Errorw("The agent rejected a delivery (signature, or a target outside the action's targets); not retried", "status", code, "response", string(resp.Body))
+	case code == http.StatusUnauthorized:
+		// The signature was rejected: the agent can't take any delivery.
+		log.Errorw("The agent rejected a delivery's signature; not retried", "status", code, "response", string(resp.Body))
 		d.setAgentStatus(ctx, effect.AgentID, effectors.AgentEffectorReady, effectors.AgentEffectorFailing)
+		return Outcome{Next: Done}
+	case code == http.StatusForbidden:
+		// The agent refused this target (target-not-allowed, target-value-invalid): a problem
+		// of the rule action, not of the agent, which keeps taking other deliveries.
+		reason := rejectionReason(resp.Body)
+		log.Warnw("The agent refused a delivery's target; not retried", "status", code, "reason", reason, "target", effect.TargetIdentity)
+		d.recordTargetRejected(ctx, &effect, reason)
 		return Outcome{Next: Done}
 	case code == http.StatusTooManyRequests, code >= 500:
 		return d.retryOrGiveUp(ctx, &effect, lastAttempt, fmt.Errorf("deliver effect: agent answered %d", code))
 	default:
 		log.Errorw("The agent rejected a delivery; not retried", "status", code, "response", string(resp.Body))
 		return Outcome{Next: Done}
+	}
+}
+
+// rejectionReason is the `error` code of an agent's rejection body ({"error", "message"}),
+// or the trimmed body.
+func rejectionReason(body []byte) string {
+	var rejection struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &rejection) == nil && rejection.Error != "" {
+		return rejection.Error
+	}
+	msg := strings.TrimSpace(string(body))
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	if msg == "" {
+		msg = "forbidden"
+	}
+	return msg
+}
+
+// recordTargetRejected records the agent's refusal of an effect's target as an error of the
+// rule action, for each subject the effect acts for (none: the effect itself).
+func (d *Deliverer) recordTargetRejected(ctx context.Context, effect *effectors.Effect, reason string) {
+	db := d.db.WithContext(ctx)
+	var subjects []uuid.UUID
+	if err := db.Model(&effectors.EffectSubject{}).Where("effect_id = ? AND entered_at IS NOT NULL", effect.ID).
+		Order("subject_id").Pluck("subject_id", &subjects).Error; err != nil {
+		d.logger.Warnw("Failed to load the effect's subjects", "effect_id", effect.ID, "error", err)
+	}
+	if len(subjects) == 0 {
+		subjects = []uuid.UUID{effect.ID}
+	}
+	err := fmt.Errorf("the agent refused target %s: %s", effect.TargetIdentity, reason)
+	for _, subjectID := range subjects {
+		if recErr := rules.RecordError(db, effect.RuleID, &effect.RuleActionID, subjectID, effect.TargetIdentity, err, d.now()); recErr != nil {
+			d.logger.Warnw("Failed to record a refused target", "effect_id", effect.ID, "error", recErr)
+		}
 	}
 }
 

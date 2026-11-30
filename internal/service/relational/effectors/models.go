@@ -19,6 +19,19 @@ const (
 	RuleKindEvent = "event"
 
 	DomainEventSubjectChanged = "subject-changed"
+
+	// SourceEngine is the outbox source of the rule engine's own jobs: rows the engine
+	// writes in the transaction that decided them, so a job is never lost to a failure
+	// after commit. The dispatcher turns each into the River job of its kind.
+	SourceEngine = "engine"
+	// DomainEventEffectTick: effects.tick for an effect (subject_id), payload {"at"}.
+	DomainEventEffectTick = "effect.tick"
+	// DomainEventEffectDeliver: effects.deliver for an effect (subject_id), payload
+	// {"generation"}.
+	DomainEventEffectDeliver = "effect.deliver"
+	// DomainEventRuleBackfill: rules.backfill for a rule (subject_id), payload
+	// {"rule_action_id"}.
+	DomainEventRuleBackfill = "rule.backfill"
 )
 
 // Effect states. pending is internal to the API and never delivered.
@@ -47,11 +60,13 @@ const (
 // changed, in the same transaction as the change. The dispatcher turns rows into rule
 // evaluations and marks them processed.
 type DomainEvent struct {
-	ID          int64     `gorm:"primaryKey;autoIncrement"`
-	Source      string    `gorm:"type:text;not null"`
-	Kind        string    `gorm:"type:text;not null"`
-	SubjectID   uuid.UUID `gorm:"type:uuid;not null"`
-	OccurredAt  time.Time `gorm:"not null"`
+	ID         int64     `gorm:"primaryKey;autoIncrement"`
+	Source     string    `gorm:"type:text;not null"`
+	Kind       string    `gorm:"type:text;not null"`
+	SubjectID  uuid.UUID `gorm:"type:uuid;not null"`
+	OccurredAt time.Time `gorm:"not null"`
+	// Payload carries a job row's arguments beyond the subject (SourceEngine rows).
+	Payload     datatypes.JSON `gorm:"type:jsonb"`
 	ProcessedAt *time.Time
 }
 
@@ -118,6 +133,19 @@ func (a *RuleAction) BeforeCreate(*gorm.DB) error {
 	}
 	return nil
 }
+
+// RuleSubjectWatch is a subject that doesn't match a rule whose `when` references now, but
+// whose result depends on now (partial evaluation with now unknown is undetermined): it can
+// start matching without a write, so rules.sweep re-evaluates it. Matching now-dependent
+// subjects are RuleSubjectMatch rows flagged now_dependent instead.
+type RuleSubjectWatch struct {
+	RuleID    uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SubjectID uuid.UUID `gorm:"type:uuid;primaryKey"`
+	UpdatedAt time.Time
+}
+
+// TableName implements gorm's Tabler.
+func (RuleSubjectWatch) TableName() string { return "ccf_rule_subject_watches" }
 
 // RuleSubjectMatch is a subject that currently matches a rule's when, and since when, so
 // `for` is timed per subject. Document is the subject document last evaluated.
@@ -299,6 +327,7 @@ func Models() []any {
 		&Rule{},
 		&RuleAction{},
 		&RuleSubjectMatch{},
+		&RuleSubjectWatch{},
 		&Effect{},
 		&EffectSubject{},
 		&EffectHistory{},
