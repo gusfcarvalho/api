@@ -92,7 +92,8 @@ message ValidateActionResponse {
 message EffectRequest {
   string action = 1;                     // the effector action
   google.protobuf.Struct action_config = 2;
-  bytes effect_document = 3;             // the effect document from the API, as JSON
+  bytes effect_document = 3;             // the effect object (not the whole webhook body), as JSON
+  string on_clear = 4;                   // the action's on_clear, else the capability default
 }
 
 message Result {
