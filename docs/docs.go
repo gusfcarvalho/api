@@ -5350,7 +5350,7 @@ const docTemplate = `{
         },
         "/effector-actions": {
             "get": {
-                "description": "The effector actions agents registered, one per (agent, action), as the most recently seen instance registered it. Filter by agent (ID), rule kind, effect type and target scheme.",
+                "description": "The effector actions agents registered, one per (agent, action), as the most recently seen instance registered it, with what the rule builder needs: the target schemes a rule can pick (accepted-schemes: declared schemes used by a targets.include pattern) and the action's params (the plugin's parameter schema, the operator's defaults and locks, and the effective defaults). Filter by agent (ID), rule kind, effect type and target scheme.",
                 "produces": [
                     "application/json"
                 ],
@@ -33927,7 +33927,7 @@ const docTemplate = `{
                 ]
             },
             "post": {
-                "description": "Creates a rule and its actions. Expressions are compiled and type-checked against the source and costed, and every action's agent, effector action and fixed target are checked; failures are a 422 with field errors. Saving needs type-level read on the source's resource (403 otherwise). An enabled rule (the default) is evaluated against every current subject in the background.",
+                "description": "Creates a rule and its actions. Expressions are compiled and type-checked against the source and costed, and every action's agent, effector action, fixed target and params (against the registered parameter schema and the operator's locks) are checked; failures are a 422 with field errors. Saving needs type-level read on the source's resource (403 otherwise). An enabled rule (the default) is evaluated against every current subject in the background.",
                 "consumes": [
                     "application/json"
                 ],
@@ -34302,7 +34302,7 @@ const docTemplate = `{
         },
         "/rules/{id}/actions": {
             "post": {
-                "description": "Adds an action to a rule; the API assigns its ID, which never changes. Validated like the actions of a new rule. Needs type-level read on the source's resource.",
+                "description": "Adds an action to a rule; the API assigns its ID, which never changes. Validated like the actions of a new rule, params included (checked against the registered parameter schema and the operator's locks: 422 with params.\u003cpath\u003e fields). Needs type-level read on the source's resource.",
                 "consumes": [
                     "application/json"
                 ],
@@ -34452,7 +34452,7 @@ const docTemplate = `{
                 ]
             },
             "put": {
-                "description": "Replaces an action's effector, target, delay, repeat and max repeats. A changed agent or effector action clears the action's effects on the old agent (transition removed) and evaluates it from scratch; other changes re-evaluate it, diffing effects by target. Needs type-level read on the source's resource.",
+                "description": "Replaces an action's effector, target, delay, repeat, max repeats and params. A changed agent or effector action clears the action's effects on the old agent (transition removed) and evaluates it from scratch; other changes re-evaluate it, diffing effects by target. Changed params are checked against the registered parameter schema and the operator's locks (422 with params.\u003cpath\u003e fields) and redeliver every active or finished effect of the action (transition redelivered). Needs type-level read on the source's resource.",
                 "consumes": [
                     "application/json"
                 ],
@@ -43996,9 +43996,42 @@ const docTemplate = `{
                 }
             }
         },
+        "handler.effectorActionParamsResponse": {
+            "type": "object",
+            "properties": {
+                "defaults": {
+                    "description": "Defaults are the operator's defaults ({} when none).",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "effective-defaults": {
+                    "description": "EffectiveDefaults are what a rule that sets nothing gets: the schema's defaults merged\nwith the operator's. Locked fields always take these values.",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "locked": {
+                    "description": "Locked are the dotted paths rules can't set; \"*\" locks every parameter.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "schema": {
+                    "description": "Schema is the plugin's parameter schema (the pkg/effector/params subset); null when the\naction takes no parameters.",
+                    "type": "object"
+                }
+            }
+        },
         "handler.effectorActionResponse": {
             "type": "object",
             "properties": {
+                "accepted-schemes": {
+                    "description": "AcceptedSchemes are the target schemes a rule can pick for this action: the declared\nschemes that appear in a targets.include pattern, in target-schemes order.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/types.EffectorTargetScheme"
+                    }
+                },
                 "agent": {
                     "type": "string"
                 },
@@ -44030,6 +44063,14 @@ const docTemplate = `{
                 },
                 "on-clear": {
                     "type": "string"
+                },
+                "params": {
+                    "description": "Params is what a rule action can set: the plugin's parameter schema, the operator's\ndefaults and locked paths.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/handler.effectorActionParamsResponse"
+                        }
+                    ]
                 },
                 "plugin": {
                     "type": "string"
@@ -44824,6 +44865,11 @@ const docTemplate = `{
                 "max-repeats": {
                     "type": "integer"
                 },
+                "params": {
+                    "description": "Params are values for the effector action's parameters: only fields its plugin's schema\ndeclares and its operator doesn't lock (docs/effectors/action-parameters.md).",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
                 "repeat": {
                     "type": "string"
                 },
@@ -44850,11 +44896,16 @@ const docTemplate = `{
                 "max-repeats": {
                     "type": "integer"
                 },
+                "params": {
+                    "description": "Params are the values the rule set for the action's parameters ({} when none).",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
                 "repeat": {
                     "type": "string"
                 },
                 "status": {
-                    "description": "Status is ok, or degraded when no fresh instance of the agent registers the action.",
+                    "description": "Status is ok, or degraded when no fresh instance of the agent registers the action or\nits params no longer match the registered parameter schema and locks.",
                     "type": "string"
                 },
                 "target": {
@@ -57840,6 +57891,11 @@ const docTemplate = `{
                     "description": "MaxRepeats is the rule action's max_repeats: how many ` + "`" + `repeated` + "`" + ` transitions an\nactivation gets before ` + "`" + `finished` + "`" + `. 0 (omitted) means unlimited, or no repeat.",
                     "type": "integer"
                 },
+                "params": {
+                    "description": "Params are the rule action's parameters: only what the rule set ({} when none). The\nagent merges them with the schema's and the operator's defaults and applies the locks.",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
                 "rule-action-id": {
                     "type": "string"
                 }
@@ -58057,6 +58113,14 @@ const docTemplate = `{
                 "on-clear": {
                     "type": "string"
                 },
+                "params": {
+                    "description": "Params is the action's parameter schema and the operator's defaults and locks\n(docs/effectors/action-parameters.md). Nil: the action takes no parameters.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/types.EffectorActionParams"
+                        }
+                    ]
+                },
                 "plugin": {
                     "type": "string"
                 },
@@ -58080,6 +58144,24 @@ const docTemplate = `{
                 },
                 "targets": {
                     "$ref": "#/definitions/types.EffectorActionTargets"
+                }
+            }
+        },
+        "types.EffectorActionParams": {
+            "type": "object",
+            "properties": {
+                "defaults": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "locked": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "schema": {
+                    "type": "object"
                 }
             }
         },

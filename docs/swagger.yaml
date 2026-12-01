@@ -3838,8 +3838,39 @@ definitions:
         description: the granting group's name, when inherited
         type: string
     type: object
+  handler.effectorActionParamsResponse:
+    properties:
+      defaults:
+        additionalProperties: {}
+        description: Defaults are the operator's defaults ({} when none).
+        type: object
+      effective-defaults:
+        additionalProperties: {}
+        description: |-
+          EffectiveDefaults are what a rule that sets nothing gets: the schema's defaults merged
+          with the operator's. Locked fields always take these values.
+        type: object
+      locked:
+        description: Locked are the dotted paths rules can't set; "*" locks every
+          parameter.
+        items:
+          type: string
+        type: array
+      schema:
+        description: |-
+          Schema is the plugin's parameter schema (the pkg/effector/params subset); null when the
+          action takes no parameters.
+        type: object
+    type: object
   handler.effectorActionResponse:
     properties:
+      accepted-schemes:
+        description: |-
+          AcceptedSchemes are the target schemes a rule can pick for this action: the declared
+          schemes that appear in a targets.include pattern, in target-schemes order.
+        items:
+          $ref: '#/definitions/types.EffectorTargetScheme'
+        type: array
       agent:
         type: string
       agent-name:
@@ -3863,6 +3894,12 @@ definitions:
         type: array
       on-clear:
         type: string
+      params:
+        allOf:
+        - $ref: '#/definitions/handler.effectorActionParamsResponse'
+        description: |-
+          Params is what a rule action can set: the plugin's parameter schema, the operator's
+          defaults and locked paths.
       plugin:
         type: string
       publish-targets:
@@ -4415,6 +4452,12 @@ definitions:
         $ref: '#/definitions/handler.ruleActionEffector'
       max-repeats:
         type: integer
+      params:
+        additionalProperties: {}
+        description: |-
+          Params are values for the effector action's parameters: only fields its plugin's schema
+          declares and its operator doesn't lock (docs/effectors/action-parameters.md).
+        type: object
       repeat:
         type: string
       target:
@@ -4432,11 +4475,17 @@ definitions:
         type: string
       max-repeats:
         type: integer
+      params:
+        additionalProperties: {}
+        description: Params are the values the rule set for the action's parameters
+          ({} when none).
+        type: object
       repeat:
         type: string
       status:
-        description: Status is ok, or degraded when no fresh instance of the agent
-          registers the action.
+        description: |-
+          Status is ok, or degraded when no fresh instance of the agent registers the action or
+          its params no longer match the registered parameter schema and locks.
         type: string
       target:
         $ref: '#/definitions/handler.ruleActionTarget'
@@ -13190,6 +13239,12 @@ definitions:
           MaxRepeats is the rule action's max_repeats: how many `repeated` transitions an
           activation gets before `finished`. 0 (omitted) means unlimited, or no repeat.
         type: integer
+      params:
+        additionalProperties: {}
+        description: |-
+          Params are the rule action's parameters: only what the rule set ({} when none). The
+          agent merges them with the schema's and the operator's defaults and applies the locks.
+        type: object
       rule-action-id:
         type: string
     type: object
@@ -13332,6 +13387,12 @@ definitions:
         type: array
       on-clear:
         type: string
+      params:
+        allOf:
+        - $ref: '#/definitions/types.EffectorActionParams'
+        description: |-
+          Params is the action's parameter schema and the operator's defaults and locks
+          (docs/effectors/action-parameters.md). Nil: the action takes no parameters.
       plugin:
         type: string
       publish-targets:
@@ -13348,6 +13409,18 @@ definitions:
         type: array
       targets:
         $ref: '#/definitions/types.EffectorActionTargets'
+    type: object
+  types.EffectorActionParams:
+    properties:
+      defaults:
+        additionalProperties: {}
+        type: object
+      locked:
+        items:
+          type: string
+        type: array
+      schema:
+        type: object
     type: object
   types.EffectorActionTargets:
     properties:
@@ -17985,9 +18058,12 @@ paths:
       - Dashboard Suggestions
   /effector-actions:
     get:
-      description: The effector actions agents registered, one per (agent, action),
-        as the most recently seen instance registered it. Filter by agent (ID), rule
-        kind, effect type and target scheme.
+      description: 'The effector actions agents registered, one per (agent, action),
+        as the most recently seen instance registered it, with what the rule builder
+        needs: the target schemes a rule can pick (accepted-schemes: declared schemes
+        used by a targets.include pattern) and the action''s params (the plugin''s
+        parameter schema, the operator''s defaults and locks, and the effective defaults).
+        Filter by agent (ID), rule kind, effect type and target scheme.'
       parameters:
       - description: Agent ID
         in: query
@@ -36969,10 +37045,11 @@ paths:
       consumes:
       - application/json
       description: Creates a rule and its actions. Expressions are compiled and type-checked
-        against the source and costed, and every action's agent, effector action and
-        fixed target are checked; failures are a 422 with field errors. Saving needs
-        type-level read on the source's resource (403 otherwise). An enabled rule
-        (the default) is evaluated against every current subject in the background.
+        against the source and costed, and every action's agent, effector action,
+        fixed target and params (against the registered parameter schema and the operator's
+        locks) are checked; failures are a 422 with field errors. Saving needs type-level
+        read on the source's resource (403 otherwise). An enabled rule (the default)
+        is evaluated against every current subject in the background.
       parameters:
       - description: Rule
         in: body
@@ -37150,9 +37227,10 @@ paths:
     post:
       consumes:
       - application/json
-      description: Adds an action to a rule; the API assigns its ID, which never changes.
-        Validated like the actions of a new rule. Needs type-level read on the source's
-        resource.
+      description: 'Adds an action to a rule; the API assigns its ID, which never
+        changes. Validated like the actions of a new rule, params included (checked
+        against the registered parameter schema and the operator''s locks: 422 with
+        params.<path> fields). Needs type-level read on the source''s resource.'
       parameters:
       - description: Rule ID
         in: path
@@ -37290,10 +37368,13 @@ paths:
     put:
       consumes:
       - application/json
-      description: Replaces an action's effector, target, delay, repeat and max repeats.
-        A changed agent or effector action clears the action's effects on the old
-        agent (transition removed) and evaluates it from scratch; other changes re-evaluate
-        it, diffing effects by target. Needs type-level read on the source's resource.
+      description: Replaces an action's effector, target, delay, repeat, max repeats
+        and params. A changed agent or effector action clears the action's effects
+        on the old agent (transition removed) and evaluates it from scratch; other
+        changes re-evaluate it, diffing effects by target. Changed params are checked
+        against the registered parameter schema and the operator's locks (422 with
+        params.<path> fields) and redeliver every active or finished effect of the
+        action (transition redelivered). Needs type-level read on the source's resource.
       parameters:
       - description: Rule ID
         in: path
