@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
+	"gorm.io/datatypes"
 )
 
 func TestEffectorAgentApi(t *testing.T) {
@@ -204,6 +205,115 @@ func (s *EffectorAgentApiSuite) TestRegistration() {
 		_, err := s.client.Effector.Register(ctx, s.instance, bad)
 		s.Equal(http.StatusUnprocessableEntity, apiStatus(err), "%v", err)
 	}
+}
+
+// notifyParams is a parameter schema with a layout enum and a per-transition template.
+func notifyParams() *types.EffectorActionParams {
+	return &types.EffectorActionParams{
+		Schema: json.RawMessage(`{"type":"object","properties":{
+			"layout":{"type":"string","enum":["short","detailed"],"default":"detailed"},
+			"on":{"type":"object","properties":{"repeated":{"type":"object","properties":{"text":{"type":"string","format":"template","maxLength":100}}}}}}}`),
+		Defaults: map[string]any{"layout": "short"},
+		Locked:   []string{"layout"},
+	}
+}
+
+func (s *EffectorAgentApiSuite) TestRegistrationParams() {
+	ctx := context.Background()
+	s.setBaseURL("https://agent.example", effectors.AgentEffectorReady)
+	reg := notifyRegistration("https://agent.example")
+	reg.Actions[0].Params = notifyParams()
+	_, err := s.client.Effector.Register(ctx, s.instance, reg)
+	s.Require().NoError(err)
+	var stored effectors.EffectorAction
+	s.Require().NoError(s.DB.Where("agent_id = ? AND name = ?", s.agent.ID, "notify-owner").First(&stored).Error)
+	s.JSONEq(string(reg.Actions[0].Params.Schema), string(stored.Schema()))
+	s.Equal([]string{"layout"}, stored.Locked())
+	defaults, err := effectors.DecodeParams(stored.ParamsDefaults)
+	s.Require().NoError(err)
+	s.Equal(map[string]any{"layout": "short"}, defaults)
+
+	// Without params the columns stay null.
+	_, err = s.client.Effector.Register(ctx, s.instance, notifyRegistration("https://agent.example"))
+	s.Require().NoError(err)
+	var plain effectors.EffectorAction
+	s.Require().NoError(s.DB.Where("agent_id = ? AND name = ?", s.agent.ID, "notify-owner").First(&plain).Error)
+	s.Nil(plain.Schema())
+	s.Empty(plain.Locked())
+
+	cases := []struct {
+		name   string
+		mutate func(*types.EffectorActionParams)
+		field  string
+	}{
+		{"schema outside the subset", func(p *types.EffectorActionParams) {
+			p.Schema = json.RawMessage(`{"type":"object","properties":{"x":{"type":"string","pattern":"^a"}}}`)
+		}, "actions[0].params.schema"},
+		{"ref", func(p *types.EffectorActionParams) {
+			p.Schema = json.RawMessage(`{"type":"object","properties":{"x":{"$ref":"#/x"}}}`)
+		}, "actions[0].params.schema"},
+		{"defaults don't match", func(p *types.EffectorActionParams) { p.Defaults = map[string]any{"layout": "huge"} }, "actions[0].params.defaults.layout"},
+		{"unknown default", func(p *types.EffectorActionParams) { p.Defaults = map[string]any{"colour": "red"} }, "actions[0].params.defaults.colour"},
+		{"locked path missing", func(p *types.EffectorActionParams) { p.Locked = []string{"layout", "on.cleared.text"} }, "actions[0].params.locked[1]"},
+		{"defaults without schema", func(p *types.EffectorActionParams) { p.Schema = nil }, "actions[0].params.defaults"},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			bad := notifyRegistration("https://agent.example")
+			bad.Actions[0].Params = notifyParams()
+			tc.mutate(bad.Actions[0].Params)
+			_, err := s.client.Effector.Register(ctx, s.instance, bad)
+			s.Equal(http.StatusUnprocessableEntity, apiStatus(err), "%v", err)
+			var apiErr *sdk.APIStatusError
+			s.Require().True(errors.As(err, &apiErr))
+			s.Contains(apiErr.Body, `"`+tc.field+`"`)
+		})
+	}
+}
+
+// A rule action whose params stop matching the registered schema or locks turns degraded,
+// and recovers once they match again.
+func (s *EffectorAgentApiSuite) TestRegistrationDegradesMismatchedParams() {
+	ctx := context.Background()
+	s.setBaseURL("https://agent.example", effectors.AgentEffectorReady)
+	rule := effectors.Rule{
+		Name: "r", Source: effectors.SourceEvidence, Kind: effectors.RuleKindState, WhenExpr: "true", Enabled: true,
+		Actions: []effectors.RuleAction{
+			{AgentID: *s.agent.ID, EffectorAction: "notify-owner", TargetIdentity: new("slack-user:UA"), Status: effectors.RuleActionStatusOK,
+				Params: datatypes.JSON(`{"on":{"repeated":{"text":"again"}}}`)},
+			{AgentID: *s.agent.ID, EffectorAction: "notify-owner", TargetIdentity: new("slack-user:UB"), Status: effectors.RuleActionStatusOK},
+		},
+	}
+	s.Require().NoError(s.DB.Create(&rule).Error)
+	status := func() []string {
+		var got []effectors.RuleAction
+		s.Require().NoError(s.DB.Where("rule_id = ?", rule.ID).Order("target_identity").Find(&got).Error)
+		return []string{got[0].Status, got[1].Status}
+	}
+
+	reg := notifyRegistration("https://agent.example")
+	reg.Actions[0].Params = notifyParams()
+	_, err := s.client.Effector.Register(ctx, s.instance, reg)
+	s.Require().NoError(err)
+	s.Equal([]string{"ok", "ok"}, status())
+
+	// The schema drops on.repeated: the first action's params no longer match.
+	reg.Actions[0].Params.Schema = json.RawMessage(`{"type":"object","properties":{"layout":{"type":"string","enum":["short","detailed"]}}}`)
+	_, err = s.client.Effector.Register(ctx, s.instance, reg)
+	s.Require().NoError(err)
+	s.Equal([]string{"degraded", "ok"}, status())
+
+	// The schema comes back, but the operator locks everything the rule sets.
+	reg.Actions[0].Params = notifyParams()
+	reg.Actions[0].Params.Locked = []string{"*"}
+	_, err = s.client.Effector.Register(ctx, s.instance, reg)
+	s.Require().NoError(err)
+	s.Equal([]string{"degraded", "ok"}, status())
+
+	reg.Actions[0].Params = notifyParams()
+	_, err = s.client.Effector.Register(ctx, s.instance, reg)
+	s.Require().NoError(err)
+	s.Equal([]string{"ok", "ok"}, status())
 }
 
 func (s *EffectorAgentApiSuite) TestRegistrationRechecksRuleActions() {

@@ -17,6 +17,7 @@ import (
 	"github.com/compliance-framework/api/internal/service/relational/agentcfg"
 	"github.com/compliance-framework/api/internal/service/relational/effectors"
 	"github.com/compliance-framework/api/internal/service/rules"
+	"github.com/compliance-framework/api/pkg/effector/params"
 	"github.com/compliance-framework/api/pkg/effector/targets"
 	"github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
@@ -190,7 +191,12 @@ func (s *Service) Register(ctx context.Context, agentID uuid.UUID, credentialID 
 		}
 		rows := make([]effectors.EffectorAction, 0, len(reg.Actions))
 		for _, a := range reg.Actions {
+			schema, defaults, locked, err := encodeActionParams(a.Params)
+			if err != nil {
+				return err
+			}
 			rows = append(rows, effectors.EffectorAction{
+				ParamsSchema: schema, ParamsDefaults: defaults, ParamsLocked: locked,
 				AgentID: agentID, InstanceID: instanceID, Name: a.Name, Plugin: a.Plugin, Effect: a.Effect,
 				RuleKinds:          datatypes.NewJSONSlice(nonNilSlice(a.RuleKinds)),
 				Targets:            datatypes.NewJSONType(types.EffectorActionTargets{Include: nonNilSlice(a.Targets.Include), Exclude: nonNilSlice(a.Targets.Exclude)}),
@@ -229,24 +235,48 @@ func (s *Service) Register(ctx context.Context, agentID uuid.UUID, credentialID 
 	return &types.EffectorRegistrationResult{Revision: revision, DeliveryKeys: s.DeliveryKeys()}, nil
 }
 
+// encodeActionParams encodes a registered action's params for its columns; each is null when
+// not set.
+func encodeActionParams(p *types.EffectorActionParams) (schema, defaults, locked datatypes.JSON, err error) {
+	if p == nil {
+		return nil, nil, nil, nil
+	}
+	if !params.IsEmpty(p.Schema) {
+		schema = datatypes.JSON(p.Schema)
+	}
+	if defaults, err = effectors.EncodeParams(p.Defaults); err != nil {
+		return nil, nil, nil, err
+	}
+	if len(p.Locked) > 0 {
+		raw, err := json.Marshal(p.Locked)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		locked = datatypes.JSON(raw)
+	}
+	return schema, defaults, locked, nil
+}
+
 // RecheckRuleActions sets each of the agent's rule actions ok when a fresh instance registers
-// its effector action, degraded otherwise.
+// its effector action and the rule action's params still match the registered schema and
+// locks, degraded otherwise.
 func (s *Service) RecheckRuleActions(ctx context.Context, tx *gorm.DB, agentID uuid.UUID) error {
 	var actions []effectors.RuleAction
 	if err := tx.WithContext(ctx).Where("agent_id = ?", agentID).Find(&actions).Error; err != nil {
 		return err
 	}
-	fresh := map[string]bool{}
+	lookedUp := map[string]*rules.RegisteredAction{}
 	for _, a := range actions {
-		ok, seen := fresh[a.EffectorAction]
+		registered, seen := lookedUp[a.EffectorAction]
 		if !seen {
-			registered, err := rules.LookupEffectorAction(ctx, tx, agentID, a.EffectorAction, s.staleAfter, s.now())
+			var err error
+			registered, err = rules.LookupEffectorAction(ctx, tx, agentID, a.EffectorAction, s.staleAfter, s.now())
 			if err != nil {
 				return err
 			}
-			ok = registered != nil && registered.Fresh
-			fresh[a.EffectorAction] = ok
+			lookedUp[a.EffectorAction] = registered
 		}
+		ok := registered != nil && registered.Fresh && rules.ParamsMatch(&registered.Action, a.Params)
 		status := effectors.RuleActionStatusDegraded
 		if ok {
 			status = effectors.RuleActionStatusOK

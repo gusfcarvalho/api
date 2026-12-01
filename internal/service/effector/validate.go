@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/compliance-framework/api/pkg/agentconfig"
+	"github.com/compliance-framework/api/pkg/effector/params"
 	"github.com/compliance-framework/api/pkg/effector/targets"
 	"github.com/compliance-framework/api/sdk/types"
 )
@@ -99,8 +100,46 @@ func ValidateRegistration(reg types.EffectorRegistration) error {
 		}
 		check("targets.include", a.Targets.Include)
 		check("targets.exclude", a.Targets.Exclude)
+		validateParams(p+".params", a.Params, fe)
 	}
 	return fe.err()
+}
+
+// validateParams checks an action's params: a schema inside the supported subset, defaults
+// that match it, and locked paths it has ("*" always). Without a schema, defaults and locked
+// paths other than "*" are rejected.
+func validateParams(p string, ap *types.EffectorActionParams, fe fieldErrors) {
+	if ap == nil {
+		return
+	}
+	schema, err := params.Parse(ap.Schema)
+	if err != nil {
+		fe.add(p+".schema", "%s", err.Error())
+		return
+	}
+	switch {
+	case schema == nil && len(ap.Defaults) > 0:
+		fe.add(p+".defaults", "defaults need a schema")
+	case schema != nil:
+		for _, e := range schema.Validate(ap.Defaults) {
+			fe.add(joinPath(p+".defaults", e.Path), "%s", e.Message)
+		}
+	}
+	for j, l := range ap.Locked {
+		if l == params.LockAll {
+			continue
+		}
+		if !schema.HasPath(l) {
+			fe.add(fmt.Sprintf("%s.locked[%d]", p, j), "%q is not a parameter in the schema", l)
+		}
+	}
+}
+
+func joinPath(prefix, path string) string {
+	if path == "" {
+		return prefix
+	}
+	return prefix + "." + path
 }
 
 // validStatuses are the statuses an agent may report.

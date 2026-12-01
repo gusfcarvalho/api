@@ -3,6 +3,8 @@
 package effectors
 
 import (
+	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/compliance-framework/api/sdk/types"
@@ -118,6 +120,9 @@ type RuleAction struct {
 	// MaxRepeats 0 means unlimited.
 	MaxRepeats int    `gorm:"not null;default:0"`
 	Status     string `gorm:"type:text;not null;default:'ok'"`
+	// Params are the values the rule set for the effector action's parameters (a JSON
+	// object; null when none), checked against the registered schema on save.
+	Params datatypes.JSON `gorm:"type:jsonb"`
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -316,6 +321,12 @@ type EffectorAction struct {
 	PublishTargets     bool                                               `gorm:"not null;default:false"`
 	SupportsExceptions bool                                               `gorm:"not null;default:false"`
 	Observations       datatypes.JSONSlice[types.EffectorObservationType] `gorm:"type:jsonb"`
+	// ParamsSchema, ParamsDefaults and ParamsLocked are the registered params: the plugin's
+	// parameter schema, the operator's defaults (an object) and locked paths (an array of
+	// strings). Each is null when not registered.
+	ParamsSchema   datatypes.JSON `gorm:"type:jsonb"`
+	ParamsDefaults datatypes.JSON `gorm:"type:jsonb"`
+	ParamsLocked   datatypes.JSON `gorm:"type:jsonb"`
 }
 
 func (EffectorAction) TableName() string { return "ccf_effector_actions" }
@@ -366,4 +377,55 @@ func EnsureIndexes(db *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// DecodeParams decodes a stored parameter object (a rule action's params, an action's
+// operator defaults); null or empty is an empty object.
+func DecodeParams(raw datatypes.JSON) (map[string]any, error) {
+	out := map[string]any{}
+	if isNullJSON(raw) {
+		return out, nil
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]any{}
+	}
+	return out, nil
+}
+
+// EncodeParams encodes a parameter object for storage; an empty one is stored as null.
+func EncodeParams(p map[string]any) (datatypes.JSON, error) {
+	if len(p) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	return datatypes.JSON(raw), nil
+}
+
+// Locked decodes the action's locked parameter paths.
+func (a EffectorAction) Locked() []string {
+	var out []string
+	if isNullJSON(a.ParamsLocked) {
+		return out
+	}
+	_ = json.Unmarshal(a.ParamsLocked, &out)
+	return out
+}
+
+// Schema returns the action's raw parameter schema, nil when it registered none.
+func (a EffectorAction) Schema() json.RawMessage {
+	if isNullJSON(a.ParamsSchema) {
+		return nil
+	}
+	return json.RawMessage(a.ParamsSchema)
+}
+
+func isNullJSON(raw datatypes.JSON) bool {
+	t := strings.TrimSpace(string(raw))
+	return t == "" || t == "null"
 }

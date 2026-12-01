@@ -88,6 +88,18 @@ type EffectorAction struct {
 	PublishTargets     bool                      `json:"publish-targets"`
 	SupportsExceptions bool                      `json:"supports-exceptions"`
 	Observations       []EffectorObservationType `json:"observations"`
+	// Params is the action's parameter schema and the operator's defaults and locks
+	// (docs/effectors/action-parameters.md). Nil: the action takes no parameters.
+	Params *EffectorActionParams `json:"params,omitempty"`
+}
+
+// EffectorActionParams is what rules may set on an action: the plugin's parameter schema (the
+// pkg/effector/params subset), the operator's defaults, and the dotted paths the operator
+// locked ("*" locks all). All optional.
+type EffectorActionParams struct {
+	Schema   json.RawMessage `json:"schema,omitempty" swaggertype:"object"`
+	Defaults map[string]any  `json:"defaults,omitempty"`
+	Locked   []string        `json:"locked,omitempty"`
 }
 
 // EffectorActionTargets is an action's include/exclude target patterns
@@ -167,6 +179,9 @@ type EffectAction struct {
 	// MaxRepeats is the rule action's max_repeats: how many `repeated` transitions an
 	// activation gets before `finished`. 0 (omitted) means unlimited, or no repeat.
 	MaxRepeats int `json:"max-repeats,omitempty"`
+	// Params are the rule action's parameters: only what the rule set ({} when none). The
+	// agent merges them with the schema's and the operator's defaults and applies the locks.
+	Params map[string]any `json:"params"`
 }
 
 // EffectTarget is the target identity, split into scheme and value.
