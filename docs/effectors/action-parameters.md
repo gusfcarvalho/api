@@ -103,7 +103,7 @@ schema's).
 | The schema uses only the supported subset | Agent | Startup, overlay apply | The agent refuses the plugin |
 | `params.defaults` match the schema; `locked` paths exist | Agent | Startup, overlay apply | The agent refuses the config |
 | A rule action's `params` match the schema and set no locked field | API | Rule save | `422` with the failing field paths |
-| Same checks again | Agent | Each delivery | The delivery is answered `422` and the effect shows it |
+| Same checks again | Agent | Each delivery | The delivery is accepted, the plugin isn't called, and the effect is reported `failed` with the field errors (a `422` would be a final rejection the effect never shows) |
 
 The agent registers each action's schema, defaults and locked paths with the API
 ([registration](wire-interface.md#put-apiagentinstancesinstanceideffector)). When an action's
