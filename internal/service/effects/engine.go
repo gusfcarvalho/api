@@ -279,6 +279,15 @@ func (e *Engine) Apply(_ context.Context, tx *gorm.DB, change rules.Change) (rul
 	case rules.ActionCreated, rules.ActionChanged:
 		id := change.Action.ID
 		out.Backfills = append(out.Backfills, BackfillRequest{RuleID: rule.ID, ActionID: &id})
+		if change.Kind == rules.ActionChanged && change.ParamsChanged {
+			if err := m.RedeliverAction(change.Action); err != nil {
+				return nil, err
+			}
+		}
+	case rules.ActionParamsChanged:
+		if err := m.RedeliverAction(change.Action); err != nil {
+			return nil, err
+		}
 	case rules.ActionRepointed:
 		// The old agent's effects are removed; the action starts from scratch on the new one.
 		var ids []uuid.UUID

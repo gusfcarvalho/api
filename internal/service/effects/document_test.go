@@ -52,6 +52,12 @@ func TestDocument(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"active-since":"2026-11-30T09:12:00Z"`)
 	assert.Contains(t, string(raw), `"event":null`)
+	assert.Contains(t, string(raw), `"params":{}`, "action.params is {} when the rule set none")
+
+	in.Params = map[string]any{"layout": "short", "on": map[string]any{"repeated": map[string]any{"text": "again"}}}
+	withParams := Document(in)
+	assert.Equal(t, in.Params, withParams.Action.Params)
+	in.Params = nil
 
 	in.Effect.Transition, in.Effect.State = TransitionCleared, effectors.EffectStateInactive
 	in.Subjects, in.Entered, in.Left = nil, nil, []string{"4d1a"}

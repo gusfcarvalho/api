@@ -540,3 +540,23 @@ func (m *Machine) Redeliver(effectID uuid.UUID) (*effectors.Effect, error) {
 	}
 	return e, nil
 }
+
+// RedeliverAction redelivers every active or finished effect of a rule action on its current
+// agent and effector action (its params changed): plugins re-render what they posted. Pending
+// and inactive effects aren't delivered as applied, so their next delivery simply carries the
+// new params.
+func (m *Machine) RedeliverAction(action *effectors.RuleAction) error {
+	var ids []uuid.UUID
+	if err := m.tx.Model(&effectors.Effect{}).
+		Where("rule_action_id = ? AND agent_id = ? AND effector_action = ? AND state IN ?", action.ID, action.AgentID, action.EffectorAction,
+			[]string{effectors.EffectStateActive, effectors.EffectStateFinished}).
+		Order("id").Pluck("id", &ids).Error; err != nil {
+		return fmt.Errorf("list the action's effects: %w", err)
+	}
+	for _, id := range ids {
+		if _, err := m.Redeliver(id); err != nil && !errors.Is(err, ErrNotRedeliverable) && !errors.Is(err, ErrEffectNotFound) {
+			return err
+		}
+	}
+	return nil
+}

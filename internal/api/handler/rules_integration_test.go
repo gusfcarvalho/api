@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -119,9 +120,12 @@ func (suite *RulesApiIntegrationSuite) registerAgent(name string, seenAt time.Ti
 	actions := []effectors.EffectorAction{
 		{
 			AgentID: *agent.ID, InstanceID: instance, Name: "notify-owner", Plugin: "slack", Effect: "notify",
-			RuleKinds:     datatypes.NewJSONSlice([]string{"state"}),
-			Targets:       datatypes.NewJSONType(types.EffectorActionTargets{Include: []string{"slack-user:*", "slack-channel:#platform*"}, Exclude: []string{"slack-user:UBOT"}}),
-			TargetSchemes: datatypes.NewJSONSlice([]types.EffectorTargetScheme{{Name: "slack-user", ValuePattern: "U[A-Z0-9]+", Description: "Slack user ID"}, {Name: "slack-channel", ValuePattern: "#[a-z0-9-]+"}}),
+			RuleKinds:      datatypes.NewJSONSlice([]string{"state"}),
+			Targets:        datatypes.NewJSONType(types.EffectorActionTargets{Include: []string{"slack-user:*", "slack-channel:#platform*"}, Exclude: []string{"slack-user:UBOT"}}),
+			TargetSchemes:  datatypes.NewJSONSlice([]types.EffectorTargetScheme{{Name: "slack-user", ValuePattern: "U[A-Z0-9]+", Description: "Slack user ID"}, {Name: "slack-channel", ValuePattern: "#[a-z0-9-]+"}, {Name: "slack-group"}}),
+			ParamsSchema:   datatypes.JSON(notifyOwnerSchema),
+			ParamsDefaults: datatypes.JSON(`{"layout":"short"}`),
+			ParamsLocked:   datatypes.JSON(`["layout"]`),
 		},
 		{
 			AgentID: *agent.ID, InstanceID: instance, Name: "block-repo", Plugin: "github", Effect: "block",
@@ -133,6 +137,13 @@ func (suite *RulesApiIntegrationSuite) registerAgent(name string, seenAt time.Ti
 	suite.Require().NoError(suite.DB.Create(&actions).Error)
 	return agent
 }
+
+// notifyOwnerSchema is notify-owner's parameter schema; its operator defaults layout to short
+// and locks it.
+const notifyOwnerSchema = `{"type":"object","properties":{
+	"layout":{"type":"string","enum":["short","detailed"],"default":"detailed"},
+	"mention":{"type":"boolean","default":false},
+	"on":{"type":"object","properties":{"repeated":{"type":"object","properties":{"text":{"type":"string","format":"template","maxLength":50}}}}}}}`
 
 func (suite *RulesApiIntegrationSuite) seedEvidence(owner, status string) uuid.UUID {
 	stream := uuid.New()
@@ -500,6 +511,106 @@ func (suite *RulesApiIntegrationSuite) TestActions() {
 	suite.Equal(400, suite.do("GET", base+"/not-a-uuid", nil).Code)
 }
 
+func (suite *RulesApiIntegrationSuite) lastChange() rules.Change {
+	suite.lifecycle.mu.Lock()
+	defer suite.lifecycle.mu.Unlock()
+	suite.Require().NotEmpty(suite.lifecycle.changes)
+	return suite.lifecycle.changes[len(suite.lifecycle.changes)-1]
+}
+
+func (suite *RulesApiIntegrationSuite) TestActionParams() {
+	// Saved with the rule, rendered back; an action without params renders {}.
+	body := suite.validRule()
+	ruleAction(body, 0)["params"] = map[string]any{"mention": true, "on": map[string]any{"repeated": map[string]any{"text": "Still failing: {{.Subject.Title}}"}}}
+	rec := suite.do("POST", "/api/rules", body)
+	suite.Require().Equal(201, rec.Code, rec.Body.String())
+	rule := decodeData[ruleResponse](suite, rec)
+	suite.Equal(map[string]any{"mention": true, "on": map[string]any{"repeated": map[string]any{"text": "Still failing: {{.Subject.Title}}"}}}, rule.Actions[0].Params)
+	suite.Equal(map[string]any{}, rule.Actions[1].Params)
+	var stored effectors.RuleAction
+	suite.Require().NoError(suite.DB.First(&stored, "id = ?", rule.Actions[1].ID).Error)
+	suite.Nil(stored.Params, "no params are stored as null")
+
+	// Invalid params on rule create: 422 with a field per failing path.
+	bad := suite.validRule()
+	ruleAction(bad, 0)["params"] = map[string]any{
+		"layout": "detailed", "colour": "red", "mention": "yes",
+		"on": map[string]any{"repeated": map[string]any{"text": strings.Repeat("x", 51)}},
+	}
+	rec = suite.do("POST", "/api/rules", bad)
+	suite.Require().Equal(422, rec.Code, rec.Body.String())
+	errs := suite.errorsOf(rec)
+	suite.Contains(errs["actions[0].params.layout"], "locked by the operator")
+	suite.Contains(errs["actions[0].params.colour"], "unknown parameter")
+	suite.Contains(errs["actions[0].params.mention"], "must be a boolean")
+	suite.Contains(errs["actions[0].params.on.repeated.text"], "at most 50")
+	suite.Len(errs, 4)
+
+	// Adding an action: the same checks, without the actions[i] prefix.
+	base := "/api/rules/" + rule.ID.String() + "/actions"
+	action := func(params map[string]any, extra map[string]any) map[string]any {
+		body := map[string]any{
+			"effector": map[string]any{"agent": "platform-notify", "action": "notify-owner"},
+			"target":   map[string]any{"identity": "slack-channel:#platform"},
+		}
+		if params != nil {
+			body["params"] = params
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		return body
+	}
+	rec = suite.do("POST", base, action(map[string]any{"on": map[string]any{"cleared": map[string]any{}}}, nil))
+	suite.Require().Equal(422, rec.Code, rec.Body.String())
+	suite.Contains(suite.errorsOf(rec)["params.on.cleared"], "unknown parameter")
+
+	rec = suite.do("POST", base, action(map[string]any{"mention": true}, nil))
+	suite.Require().Equal(201, rec.Code, rec.Body.String())
+	one := base + "/" + decodeData[ruleActionResponse](suite, rec).ID.String()
+
+	// Only params change: the action's effects are redelivered, not re-evaluated.
+	suite.lifecycle.reset()
+	rec = suite.do("PUT", one, action(map[string]any{"mention": false}, nil))
+	suite.Require().Equal(200, rec.Code, rec.Body.String())
+	suite.Equal(map[string]any{"mention": false}, decodeData[ruleActionResponse](suite, rec).Params)
+	change := suite.lastChange()
+	suite.Equal(rules.ActionParamsChanged, change.Kind)
+	suite.True(change.ParamsChanged)
+
+	// The same params again: nothing to apply.
+	suite.lifecycle.reset()
+	suite.Require().Equal(200, suite.do("PUT", one, action(map[string]any{"mention": false}, nil)).Code)
+	suite.Empty(suite.lifecycle.kinds())
+
+	// Params and timing: re-evaluated, and flagged for redelivery.
+	rec = suite.do("PUT", one, action(map[string]any{"mention": true}, map[string]any{"delay": "1h"}))
+	suite.Require().Equal(200, rec.Code, rec.Body.String())
+	change = suite.lastChange()
+	suite.Equal(rules.ActionChanged, change.Kind)
+	suite.True(change.ParamsChanged)
+
+	// Clearing params is a change too.
+	suite.lifecycle.reset()
+	rec = suite.do("PUT", one, action(nil, map[string]any{"delay": "1h"}))
+	suite.Require().Equal(200, rec.Code, rec.Body.String())
+	suite.Equal(map[string]any{}, decodeData[ruleActionResponse](suite, rec).Params)
+	suite.Equal([]rules.ChangeKind{rules.ActionParamsChanged}, suite.lifecycle.kinds())
+
+	// A locked field on update: 422.
+	rec = suite.do("PUT", one, action(map[string]any{"layout": "detailed"}, nil))
+	suite.Require().Equal(422, rec.Code, rec.Body.String())
+	suite.Contains(suite.errorsOf(rec)["params.layout"], "locked by the operator")
+
+	// An action that registers no schema takes no params.
+	suite.Require().NoError(suite.DB.Model(&effectors.EffectorAction{}).Where("agent_id = ? AND name = ?", suite.agent.ID, "notify-owner").
+		Updates(map[string]any{"params_schema": nil, "params_defaults": nil, "params_locked": nil}).Error)
+	rec = suite.do("PUT", one, action(map[string]any{"mention": true}, nil))
+	suite.Require().Equal(422, rec.Code, rec.Body.String())
+	suite.Contains(suite.errorsOf(rec)["params"], "declares no parameters")
+	suite.Require().Equal(200, suite.do("PUT", one, action(nil, nil)).Code)
+}
+
 func (suite *RulesApiIntegrationSuite) TestPreview() {
 	alice := suite.seedEvidence("UALICE", "not-satisfied")
 	alice2 := suite.seedEvidence("UALICE", "not-satisfied")
@@ -570,8 +681,27 @@ func (suite *RulesApiIntegrationSuite) TestEffectorActions() {
 	rec = suite.do("GET", "/api/effector-actions?kind=state&target-scheme=slack-user", nil)
 	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &resp))
 	suite.Require().Len(resp.Data, 1)
-	suite.Equal("notify-owner", resp.Data[0].Name)
-	suite.Equal([]string{"slack-user:*", "slack-channel:#platform*"}, resp.Data[0].Targets.Include)
+	notify := resp.Data[0]
+	suite.Equal("notify-owner", notify.Name)
+	suite.Equal([]string{"slack-user:*", "slack-channel:#platform*"}, notify.Targets.Include)
+	suite.Len(notify.TargetSchemes, 3)
+	// slack-group is declared but no include pattern uses it.
+	suite.Equal([]types.EffectorTargetScheme{{Name: "slack-user", ValuePattern: "U[A-Z0-9]+", Description: "Slack user ID"}, {Name: "slack-channel", ValuePattern: "#[a-z0-9-]+"}}, notify.AcceptedSchemes)
+	suite.JSONEq(notifyOwnerSchema, string(notify.Params.Schema))
+	suite.Equal(map[string]any{"layout": "short"}, notify.Params.Defaults)
+	suite.Equal([]string{"layout"}, notify.Params.Locked)
+	suite.Equal(map[string]any{"layout": "short", "mention": false}, notify.Params.EffectiveDefaults)
+
+	rec = suite.do("GET", "/api/effector-actions?kind=event", nil)
+	var events GenericDataListResponse[effectorActionResponse]
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &events))
+	suite.Require().Len(events.Data, 1)
+	block := events.Data[0]
+	suite.Equal("github-repo", block.AcceptedSchemes[0].Name)
+	suite.Equal("null", string(block.Params.Schema), "an action without a schema takes no parameters")
+	suite.Equal(map[string]any{}, block.Params.Defaults)
+	suite.Equal([]string{}, block.Params.Locked)
+	suite.Contains(rec.Body.String(), `"params":{"schema":null,"defaults":{},"locked":[],"effective-defaults":{}}`)
 
 	rec = suite.do("GET", "/api/effector-actions?agent="+uuid.NewString(), nil)
 	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &resp))

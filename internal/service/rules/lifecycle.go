@@ -26,6 +26,9 @@ const (
 	ActionCreated ChangeKind = "action-created"
 	// ActionChanged: the action's target, delay, repeat or max repeats changed; re-evaluate it.
 	ActionChanged ChangeKind = "action-changed"
+	// ActionParamsChanged: only the action's params changed; its delivered effects are
+	// redelivered so plugins re-render them.
+	ActionParamsChanged ChangeKind = "action-params-changed"
 	// ActionRepointed: the action's agent or effector action changed; its effects are
 	// cleared as removed on the old agent and it's evaluated from scratch.
 	ActionRepointed ChangeKind = "action-repointed"
@@ -38,6 +41,9 @@ type Change struct {
 	Kind   ChangeKind
 	Rule   effectors.Rule
 	Action *effectors.RuleAction
+	// ParamsChanged: the action's params changed (ActionChanged, ActionParamsChanged): its
+	// active and finished effects are redelivered.
+	ParamsChanged bool
 }
 
 // AfterCommit is work to run once the transaction that saved a change commits (enqueuing

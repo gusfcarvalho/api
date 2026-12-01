@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -103,6 +105,9 @@ type ruleActionRequest struct {
 	Delay      string             `json:"delay,omitempty"`
 	Repeat     string             `json:"repeat,omitempty"`
 	MaxRepeats int                `json:"max-repeats,omitempty"`
+	// Params are values for the effector action's parameters: only fields its plugin's schema
+	// declares and its operator doesn't lock (docs/effectors/action-parameters.md).
+	Params map[string]any `json:"params,omitempty"`
 }
 
 // ruleActionEffector names the agent (an ID, or a name exactly one active agent has) and the
@@ -127,7 +132,10 @@ type ruleActionResponse struct {
 	Delay      string             `json:"delay,omitempty"`
 	Repeat     string             `json:"repeat,omitempty"`
 	MaxRepeats int                `json:"max-repeats,omitempty"`
-	// Status is ok, or degraded when no fresh instance of the agent registers the action.
+	// Params are the values the rule set for the action's parameters ({} when none).
+	Params map[string]any `json:"params"`
+	// Status is ok, or degraded when no fresh instance of the agent registers the action or
+	// its params no longer match the registered parameter schema and locks.
 	Status    string    `json:"status"`
 	CreatedAt time.Time `json:"created-at"`
 	UpdatedAt time.Time `json:"updated-at"`
@@ -312,6 +320,24 @@ func (h *RulesHandler) validateAction(ctx context.Context, prefix string, req ru
 	}
 	out.action.MaxRepeats = req.MaxRepeats
 
+	if out.registered != nil {
+		reg := &out.registered.Action
+		if reg.Schema() == nil && len(req.Params) > 0 {
+			fail("params", fmt.Sprintf("%s declares no parameters", name))
+		} else {
+			for _, e := range rules.CheckParams(reg, req.Params) {
+				field := "params"
+				if e.Path != "" {
+					field += "." + e.Path
+				}
+				fail(field, e.Message)
+			}
+		}
+	}
+	if out.action.Params, err = effectors.EncodeParams(req.Params); err != nil {
+		fail("params", "must be a JSON object")
+	}
+
 	out.action.Status = effectors.RuleActionStatusOK
 	if out.registered != nil && !out.registered.Fresh {
 		out.action.Status = effectors.RuleActionStatusDegraded
@@ -429,6 +455,10 @@ func renderAction(a effectors.RuleAction, names map[uuid.UUID]string) ruleAction
 		CreatedAt:  a.CreatedAt,
 		UpdatedAt:  a.UpdatedAt,
 	}
+	out.Params, _ = effectors.DecodeParams(a.Params)
+	if out.Params == nil {
+		out.Params = map[string]any{}
+	}
 	if a.TargetIdentity != nil {
 		out.Target.Identity = *a.TargetIdentity
 	}
@@ -481,6 +511,16 @@ func (h *RulesHandler) touchRule(ctx *echo.Context, tx *gorm.DB, ruleID uuid.UUI
 	return tx.Model(&effectors.Rule{}).Where("id = ?", ruleID).Updates(map[string]any{
 		"updated_by": currentUserUUID(ctx), "updated_at": h.now(),
 	}).Error
+}
+
+// paramsDiffer compares two stored params objects by value (jsonb doesn't keep key order).
+func paramsDiffer(a, b []byte) bool {
+	am, errA := effectors.DecodeParams(a)
+	bm, errB := effectors.DecodeParams(b)
+	if errA != nil || errB != nil {
+		return !bytes.Equal(a, b)
+	}
+	return !reflect.DeepEqual(am, bm)
 }
 
 func strPtrValue(s *string) string {
@@ -594,7 +634,7 @@ func (h *RulesHandler) Get(ctx *echo.Context) error {
 // Create godoc
 //
 //	@Summary		Create a rule
-//	@Description	Creates a rule and its actions. Expressions are compiled and type-checked against the source and costed, and every action's agent, effector action and fixed target are checked; failures are a 422 with field errors. Saving needs type-level read on the source's resource (403 otherwise). An enabled rule (the default) is evaluated against every current subject in the background.
+//	@Description	Creates a rule and its actions. Expressions are compiled and type-checked against the source and costed, and every action's agent, effector action, fixed target and params (against the registered parameter schema and the operator's locks) are checked; failures are a 422 with field errors. Saving needs type-level read on the source's resource (403 otherwise). An enabled rule (the default) is evaluated against every current subject in the background.
 //	@Tags			Rules
 //	@Accept			json
 //	@Produce		json
@@ -863,7 +903,7 @@ func (h *RulesHandler) SetEnabled(ctx *echo.Context) error {
 // CreateAction godoc
 //
 //	@Summary		Add a rule action
-//	@Description	Adds an action to a rule; the API assigns its ID, which never changes. Validated like the actions of a new rule. Needs type-level read on the source's resource.
+//	@Description	Adds an action to a rule; the API assigns its ID, which never changes. Validated like the actions of a new rule, params included (checked against the registered parameter schema and the operator's locks: 422 with params.<path> fields). Needs type-level read on the source's resource.
 //	@Tags			Rules
 //	@Accept			json
 //	@Produce		json
@@ -952,7 +992,7 @@ func (h *RulesHandler) GetAction(ctx *echo.Context) error {
 // UpdateAction godoc
 //
 //	@Summary		Change a rule action
-//	@Description	Replaces an action's effector, target, delay, repeat and max repeats. A changed agent or effector action clears the action's effects on the old agent (transition removed) and evaluates it from scratch; other changes re-evaluate it, diffing effects by target. Needs type-level read on the source's resource.
+//	@Description	Replaces an action's effector, target, delay, repeat, max repeats and params. A changed agent or effector action clears the action's effects on the old agent (transition removed) and evaluates it from scratch; other changes re-evaluate it, diffing effects by target. Changed params are checked against the registered parameter schema and the operator's locks (422 with params.<path> fields) and redeliver every active or finished effect of the action (transition redelivered). Needs type-level read on the source's resource.
 //	@Tags			Rules
 //	@Accept			json
 //	@Produce		json
@@ -995,6 +1035,7 @@ func (h *RulesHandler) UpdateAction(ctx *echo.Context) error {
 	repointed := next.AgentID != current.AgentID || next.EffectorAction != current.EffectorAction
 	targetChanged := strPtrValue(next.TargetIdentity) != strPtrValue(current.TargetIdentity) || strPtrValue(next.TargetExpr) != strPtrValue(current.TargetExpr)
 	timingChanged := next.DelaySeconds != current.DelaySeconds || next.RepeatSeconds != current.RepeatSeconds || next.MaxRepeats != current.MaxRepeats
+	paramsChanged := paramsDiffer(current.Params, next.Params)
 
 	var after rules.AfterCommit
 	err = h.db.WithContext(ctx.Request().Context()).Transaction(func(tx *gorm.DB) error {
@@ -1002,7 +1043,7 @@ func (h *RulesHandler) UpdateAction(ctx *echo.Context) error {
 			"agent_id": next.AgentID, "effector_action": next.EffectorAction,
 			"target_identity": next.TargetIdentity, "target_expr": next.TargetExpr,
 			"delay_seconds": next.DelaySeconds, "repeat_seconds": next.RepeatSeconds,
-			"max_repeats": next.MaxRepeats, "status": next.Status, "updated_at": h.now(),
+			"max_repeats": next.MaxRepeats, "params": next.Params, "status": next.Status, "updated_at": h.now(),
 		}).Error; err != nil {
 			return err
 		}
@@ -1020,11 +1061,13 @@ func (h *RulesHandler) UpdateAction(ctx *echo.Context) error {
 			kind = rules.ActionRepointed
 		case (targetChanged || timingChanged) && rule.Enabled:
 			kind = rules.ActionChanged
+		case paramsChanged && rule.Enabled:
+			kind = rules.ActionParamsChanged
 		default:
 			return nil
 		}
 		var err error
-		after, err = h.applyChange(ctx.Request().Context(), tx, rules.Change{Kind: kind, Rule: *rule, Action: &next})
+		after, err = h.applyChange(ctx.Request().Context(), tx, rules.Change{Kind: kind, Rule: *rule, Action: &next, ParamsChanged: paramsChanged})
 		return err
 	})
 	if err != nil {

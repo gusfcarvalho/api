@@ -491,6 +491,73 @@ func (s *EngineSuite) TestRepointAndDeleteAction() {
 	s.Equal(effectors.EffectStateInactive, fresh.State)
 }
 
+// Changing a rule action's params redelivers its active and finished effects (transition
+// redelivered), and the document carries the new params.
+func (s *EngineSuite) TestParamsChangeRedelivers() {
+	alice, bob, carol := uuid.New(), uuid.New(), uuid.New()
+	s.collect(alice, "UALICE", "not-satisfied")
+	s.collect(bob, "UBOB", "not-satisfied")
+	s.collect(carol, "UCAROL", "not-satisfied")
+	s.evaluate(alice)
+	s.evaluate(bob)
+	s.evaluate(carol)
+	s.at(10 * time.Minute)
+	s.tick("slack-user:UALICE")
+	s.tick("slack-user:UBOB")
+	// Carol's evidence passes: her effect clears (inactive), and isn't redelivered.
+	s.collect(carol, "UCAROL", "satisfied")
+	s.evaluate(carol)
+	s.tick("slack-user:UCAROL")
+	// Bob's effect finishes (max 2 repeats).
+	s.at(70 * time.Minute)
+	s.tick("slack-user:UBOB")
+	s.at(130 * time.Minute)
+	s.tick("slack-user:UBOB")
+	aliceEffect, bobEffect, carolEffect := s.effect("slack-user:UALICE"), s.effect("slack-user:UBOB"), s.effect("slack-user:UCAROL")
+	s.Equal(effectors.EffectStateActive, aliceEffect.State)
+	s.Equal(effectors.EffectStateFinished, bobEffect.State)
+	s.NotEqual(effectors.EffectStateActive, carolEffect.State)
+	s.NotEqual(effectors.EffectStateFinished, carolEffect.State)
+
+	hook, _, err := effects.LoadWebhook(context.Background(), s.DB, aliceEffect.ID, "")
+	s.Require().NoError(err)
+	s.Equal(map[string]any{}, hook.Effect.Action.Params, "no params: {}")
+
+	action := s.rule.Actions[0]
+	action.Params = datatypes.JSON(`{"layout":"short"}`)
+	s.Require().NoError(s.DB.Model(&effectors.RuleAction{}).Where("id = ?", action.ID).Update("params", action.Params).Error)
+	before := len(s.sched.deliveries)
+	s.apply(rules.Change{Kind: rules.ActionParamsChanged, Rule: s.rule, Action: &action, ParamsChanged: true})
+	s.Empty(s.sched.backfills, "a params change doesn't re-evaluate")
+	s.Len(s.sched.deliveries, before+2)
+
+	for _, prev := range []effectors.Effect{aliceEffect, bobEffect} {
+		now := s.effect(prev.TargetIdentity)
+		s.Equal(prev.Generation+1, now.Generation, prev.TargetIdentity)
+		s.Equal(effects.TransitionRedelivered, now.Transition)
+		s.Equal(prev.State, now.State, "redelivery keeps the state")
+		s.True(now.Held)
+		s.Contains(s.deliveredGenerations(now.ID), now.Generation)
+		hook, _, err := effects.LoadWebhook(context.Background(), s.DB, now.ID, "")
+		s.Require().NoError(err)
+		s.Equal(types.EffectEventApply, hook.Type)
+		s.Equal(effects.TransitionRedelivered, hook.Effect.Transition)
+		s.Equal(map[string]any{"layout": "short"}, hook.Effect.Action.Params)
+	}
+	s.Equal(carolEffect.Generation, s.effect("slack-user:UCAROL").Generation, "an inactive effect isn't redelivered")
+
+	// Params changed with the timing: re-evaluated and redelivered.
+	action.Params = datatypes.JSON(`{"layout":"detailed"}`)
+	s.Require().NoError(s.DB.Model(&effectors.RuleAction{}).Where("id = ?", action.ID).Update("params", action.Params).Error)
+	s.apply(rules.Change{Kind: rules.ActionChanged, Rule: s.rule, Action: &action, ParamsChanged: true})
+	s.Len(s.sched.backfills, 1)
+	s.Equal(aliceEffect.Generation+2, s.effect("slack-user:UALICE").Generation)
+
+	// A timing change alone doesn't redeliver.
+	s.apply(rules.Change{Kind: rules.ActionChanged, Rule: s.rule, Action: &action})
+	s.Equal(aliceEffect.Generation+2, s.effect("slack-user:UALICE").Generation)
+}
+
 func (s *EngineSuite) TestEvaluationErrorsAreRecorded() {
 	noOwner, badOwner := uuid.New(), uuid.New()
 	s.collect(noOwner, "", "not-satisfied")

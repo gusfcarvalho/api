@@ -58,6 +58,8 @@ type DocumentInput struct {
 	EffectType string
 	// MaxRepeats is the rule action's max_repeats (0: unlimited).
 	MaxRepeats int
+	// Params are the rule action's params (nil: none).
+	Params map[string]any
 	// Subjects that have entered the effect.
 	Subjects []SubjectEntry
 	// Entered and Left are the subject IDs that changed with the effect's generation.
@@ -82,6 +84,7 @@ func Document(in DocumentInput) types.Effect {
 			EffectorAction: e.EffectorAction,
 			Effect:         in.EffectType,
 			MaxRepeats:     in.MaxRepeats,
+			Params:         in.Params,
 		},
 		Target:     splitTarget(e.TargetIdentity),
 		Exceptions: []types.EffectException{},
@@ -90,6 +93,9 @@ func Document(in DocumentInput) types.Effect {
 			Subjects: []types.EffectSubject{},
 			Changes:  &types.EffectChanges{Entered: nonNil(in.Entered), Left: nonNil(in.Left)},
 		},
+	}
+	if doc.Action.Params == nil {
+		doc.Action.Params = map[string]any{}
 	}
 	if e.State == effectors.EffectStatePending {
 		doc.State = effectors.EffectStateInactive

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"slices"
 	"sort"
@@ -12,6 +13,8 @@ import (
 	"github.com/compliance-framework/api/internal/config"
 	"github.com/compliance-framework/api/internal/service/relational"
 	"github.com/compliance-framework/api/internal/service/relational/effectors"
+	"github.com/compliance-framework/api/pkg/effector/params"
+	"github.com/compliance-framework/api/pkg/effector/targets"
 	"github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v5"
@@ -42,15 +45,21 @@ func (h *EffectorActionsHandler) Register(g *echo.Group, ruleGuard middleware.Re
 }
 
 type effectorActionResponse struct {
-	Agent              string                          `json:"agent"`
-	AgentName          string                          `json:"agent-name"`
-	Name               string                          `json:"name"`
-	Description        string                          `json:"description,omitempty"`
-	Plugin             string                          `json:"plugin"`
-	Effect             string                          `json:"effect"`
-	RuleKinds          []string                        `json:"rule-kinds"`
-	Targets            types.EffectorActionTargets     `json:"targets"`
-	TargetSchemes      []types.EffectorTargetScheme    `json:"target-schemes"`
+	Agent         string                       `json:"agent"`
+	AgentName     string                       `json:"agent-name"`
+	Name          string                       `json:"name"`
+	Description   string                       `json:"description,omitempty"`
+	Plugin        string                       `json:"plugin"`
+	Effect        string                       `json:"effect"`
+	RuleKinds     []string                     `json:"rule-kinds"`
+	Targets       types.EffectorActionTargets  `json:"targets"`
+	TargetSchemes []types.EffectorTargetScheme `json:"target-schemes"`
+	// AcceptedSchemes are the target schemes a rule can pick for this action: the declared
+	// schemes that appear in a targets.include pattern, in target-schemes order.
+	AcceptedSchemes []types.EffectorTargetScheme `json:"accepted-schemes"`
+	// Params is what a rule action can set: the plugin's parameter schema, the operator's
+	// defaults and locked paths.
+	Params             effectorActionParamsResponse    `json:"params"`
 	OnClear            string                          `json:"on-clear,omitempty"`
 	PublishTargets     bool                            `json:"publish-targets"`
 	SupportsExceptions bool                            `json:"supports-exceptions"`
@@ -61,10 +70,60 @@ type effectorActionResponse struct {
 	Instances int `json:"instances"`
 }
 
+// effectorActionParamsResponse is an action's registered params, for the rule builder's form.
+type effectorActionParamsResponse struct {
+	// Schema is the plugin's parameter schema (the pkg/effector/params subset); null when the
+	// action takes no parameters.
+	Schema json.RawMessage `json:"schema" swaggertype:"object"`
+	// Defaults are the operator's defaults ({} when none).
+	Defaults map[string]any `json:"defaults"`
+	// Locked are the dotted paths rules can't set; "*" locks every parameter.
+	Locked []string `json:"locked"`
+	// EffectiveDefaults are what a rule that sets nothing gets: the schema's defaults merged
+	// with the operator's. Locked fields always take these values.
+	EffectiveDefaults map[string]any `json:"effective-defaults"`
+}
+
+// renderActionParams renders an action's registered params.
+func renderActionParams(a effectors.EffectorAction) effectorActionParamsResponse {
+	out := effectorActionParamsResponse{Schema: a.Schema(), Locked: a.Locked()}
+	if out.Locked == nil {
+		out.Locked = []string{}
+	}
+	defaults, err := effectors.DecodeParams(a.ParamsDefaults)
+	if err != nil {
+		defaults = map[string]any{}
+	}
+	out.Defaults = defaults
+	schemaDefaults := map[string]any{}
+	if s, err := params.Parse(a.Schema()); err == nil {
+		schemaDefaults = s.Defaults()
+	}
+	out.EffectiveDefaults = params.Merge(schemaDefaults, defaults, nil, nil)
+	return out
+}
+
+// acceptedSchemes are the declared target schemes some include pattern uses.
+func acceptedSchemes(a effectors.EffectorAction) []types.EffectorTargetScheme {
+	included := map[string]bool{}
+	for _, raw := range a.Targets.Data().Include {
+		if p, err := targets.ParsePattern(raw); err == nil {
+			included[p.Scheme] = true
+		}
+	}
+	out := []types.EffectorTargetScheme{}
+	for _, s := range a.TargetSchemes {
+		if included[s.Name] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // List godoc
 //
 //	@Summary		List effector actions
-//	@Description	The effector actions agents registered, one per (agent, action), as the most recently seen instance registered it. Filter by agent (ID), rule kind, effect type and target scheme.
+//	@Description	The effector actions agents registered, one per (agent, action), as the most recently seen instance registered it, with what the rule builder needs: the target schemes a rule can pick (accepted-schemes: declared schemes used by a targets.include pattern) and the action's params (the plugin's parameter schema, the operator's defaults and locks, and the effective defaults). Filter by agent (ID), rule kind, effect type and target scheme.
 //	@Tags			Rules
 //	@Produce		json
 //	@Param			agent			query		string	false	"Agent ID"
@@ -137,6 +196,7 @@ func (h *EffectorActionsHandler) List(ctx *echo.Context) error {
 			Agent: a.AgentID.String(), Name: a.Name, Description: a.Description, Plugin: a.Plugin, Effect: a.Effect,
 			RuleKinds: nonNilStrings(a.RuleKinds), Targets: a.Targets.Data(),
 			TargetSchemes: append([]types.EffectorTargetScheme{}, a.TargetSchemes...), OnClear: a.OnClear,
+			AcceptedSchemes: acceptedSchemes(a), Params: renderActionParams(a),
 			PublishTargets: a.PublishTargets, SupportsExceptions: a.SupportsExceptions,
 			Observations: append([]types.EffectorObservationType{}, a.Observations...),
 			Fresh:        fresh, Instances: 1,

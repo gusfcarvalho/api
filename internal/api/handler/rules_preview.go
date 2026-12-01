@@ -288,6 +288,7 @@ func previewEffect(rule effectors.Rule, action effectors.RuleAction, identity, e
 		Rule:       rule,
 		EffectType: effectType,
 	}
+	in.Params, _ = effectors.DecodeParams(action.Params)
 	for i, id := range subjectIDs {
 		if i >= previewMaxDocSubjects {
 			break
