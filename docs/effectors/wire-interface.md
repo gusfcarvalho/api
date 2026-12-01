@@ -235,7 +235,7 @@ The set an agent holds, and that `GET /api/agent/effects` returns, is bounded:
 | Effect | Held while |
 | --- | --- |
 | State effect, active | It's active |
-| State effect, finished | Until the agent reports the `finished` delivery as applied. Then it's dropped; the API still keeps it until it clears |
+| State effect, finished | Until the agent reports the `finished` delivery (or a later `updated` while finished) as applied. Then it's dropped; the API still keeps it until it clears |
 | State effect, inactive | Until the agent reports its `cleared` (or `disabled`, `removed`) as applied. Then it's dropped from the set |
 | Event effect (`occurred`) | Until the agent reports a final status (`applied`, `failed`, `dismissed`). Then it's dropped |
 

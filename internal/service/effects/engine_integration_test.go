@@ -239,35 +239,45 @@ func (s *EngineSuite) TestLifecycle() {
 	s.tick(alice)
 	s.Equal(int64(5), s.effect(alice).Generation)
 
-	// A passes: B still holds, the effect stays finished, nothing is delivered.
+	// A passes: B still holds. Delivered as updated (A left) and still finished, with the
+	// repeat count kept.
 	s.at(280 * time.Minute)
 	s.collect(a, "UALICE", "satisfied")
 	s.evaluate(a)
 	e = s.effect(alice)
 	s.Equal(effectors.EffectStateFinished, e.State)
-	s.Equal(int64(5), e.Generation)
+	s.Equal(effects.TransitionUpdated, e.Transition)
+	s.Equal(2, e.RepeatCount)
+	s.Equal(int64(6), e.Generation)
+
+	// Still no repeats after that update.
+	s.at(340 * time.Minute)
+	s.tick(alice)
+	s.Equal(int64(6), s.effect(alice).Generation)
 
 	// B passes: cleared.
-	s.at(290 * time.Minute)
+	s.at(350 * time.Minute)
 	s.collect(b, "UALICE", "satisfied")
 	s.evaluate(b)
 	e = s.effect(alice)
 	s.Equal(effectors.EffectStateInactive, e.State)
 	s.Equal(effects.TransitionCleared, e.Transition)
-	s.Equal(int64(6), e.Generation)
+	s.Equal(int64(7), e.Generation)
 
-	s.Equal([]int64{1, 2, 3, 4, 5, 6}, s.deliveredGenerations(e.ID))
+	s.Equal([]int64{1, 2, 3, 4, 5, 6, 7}, s.deliveredGenerations(e.ID))
 	h := s.history(e.ID)
-	s.Require().Len(h, 6)
+	s.Require().Len(h, 7)
 	transitions := []string{}
 	for _, row := range h {
 		transitions = append(transitions, row.Transition)
 	}
-	s.Equal([]string{"activated", "repeated", "updated", "repeated", "finished", "cleared"}, transitions)
+	s.Equal([]string{"activated", "repeated", "updated", "repeated", "finished", "updated", "cleared"}, transitions)
 	s.Equal(2, h[4].RepeatCount, "the finished delivery is repeat 2 of 2")
 	s.Equal([]string{a.String()}, []string(h[0].Entered))
 	s.Equal([]string{b.String()}, []string(h[2].Entered))
-	s.Equal([]string{b.String()}, []string(h[5].Left))
+	s.Equal([]string{a.String()}, []string(h[5].Left))
+	s.Equal(effectors.EffectStateFinished, h[5].State)
+	s.Equal([]string{b.String()}, []string(h[6].Left))
 
 	var matches int64
 	s.Require().NoError(s.DB.Model(&effectors.RuleSubjectMatch{}).Count(&matches).Error)

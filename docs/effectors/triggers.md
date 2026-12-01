@@ -42,6 +42,7 @@ stateDiagram-v2
     active --> active: a subject entered or left, exceptions changed, or repeat elapsed
     active --> finished: last repeat (max_repeats)
     finished --> active: a new subject entered (repeat count reset)
+    finished --> finished: a subject left, others still match (updated, no repeats)
     finished --> inactive: no subject matches
     active --> inactive: no subject matches
   }
@@ -340,7 +341,7 @@ cause deliveries; transitions do:
 | Transition | Happens when | Delivered |
 | --- | --- | --- |
 | `activated` | The first subject **entered**: it matched for `for`, plus the rule action's `delay` | Once |
-| `updated` | A subject entered or left, or the exceptions changed, while active | Once per change. A subject entering resets the repeat count |
+| `updated` | A subject entered or left, or the exceptions changed, while active; or a subject left a finished effect while others still match (it stays finished) | Once per change. A subject entering resets the repeat count |
 | `repeated` | The rule action's `repeat` interval passed since the last entry or repeat | Once per interval, before the last repeat |
 | `finished` | The last repeat: the `max_repeats`th interval passed and the condition still holds. Delivered instead of that `repeated`, with `repeat-count` = `max_repeats` | Once |
 | `redelivered` | An admin asked to apply it again | Once per request |

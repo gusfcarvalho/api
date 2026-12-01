@@ -217,8 +217,8 @@ Per (rule action, target), in one transaction with `SELECT … FOR UPDATE` on th
   `pending`.
 - Entering: `inactive/pending → active` (`activated`) or `active → active` (`updated`), or
   `finished → active` (`activated`). Every entry resets `repeat_count` to 0.
-- A subject **leaves** when it stops matching: `updated` while others remain, `cleared` when
-  none do.
+- A subject **leaves** when it stops matching: `updated` while others remain (also on a
+  finished effect, which stays finished with its repeat count), `cleared` when none do.
 - `repeat`: `effects.tick` at `last entry or repeat + repeat`. The repeat that reaches
   `max_repeats` is delivered as `finished` (with `repeat_count` = `max_repeats`) instead of
   `repeated`; no more ticks.

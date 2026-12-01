@@ -370,12 +370,17 @@ func (m *Machine) Settle(e *effectors.Effect, rule *effectors.Rule, action *effe
 		now := m.now
 		e.ActiveSince, e.LastRepeatAt, e.RepeatCount = &now, &now, 0
 	case prev == effectors.EffectStateFinished:
-		if len(entered) > 0 {
+		switch {
+		case len(entered) > 0:
 			// A new subject entered a finished effect: it acts again, repeats counted afresh.
 			transition = TransitionActivated
 			e.State = effectors.EffectStateActive
 			now := m.now
 			e.LastRepeatAt, e.RepeatCount = &now, 0
+		case len(left) > 0:
+			// Subjects left but others still hold: delivered as updated so the plugin can act
+			// on the ones that left (resolve their messages). It stays finished: no repeats.
+			transition = TransitionUpdated
 		}
 	case prev == effectors.EffectStateActive:
 		switch {
