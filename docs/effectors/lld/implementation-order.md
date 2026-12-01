@@ -59,6 +59,18 @@ flowchart LR
 | 4 | UI stack, PRs 1–6 | Reviewed; `make reviewable` and `npm run build` pass at the top |
 | 5 | Throwaway local setup and the scenario below | The scenario passes |
 
+## Phase 1b: action parameters (on the same forks)
+
+Added after trying phase 1 ([action parameters](../action-parameters.md)). One commit series
+per repository, on `effectors-phase1`, in this order:
+
+| Step | Repository | What |
+| --- | --- | --- |
+| 1 | api | `params_schema` subset validator (shared public package, used by the agent too); registration stores each action's `params` (schema, defaults, locked); rule actions get `params`, checked on save (`422` with paths); effect document `action.params`; changing `params` redelivers the action's effects; a rule action whose `params` stop matching turns `degraded`; the action listing the UI uses returns `params` and the accepted target schemes |
+| 2 | agent | `Capability.params_schema` and `EffectRequest.params` in the proto; validate schema subset, `params.defaults` and `params.locked` at startup; register them; merge and lock on delivery, `422` on invalid |
+| 3 | effector-slack-notify | The [parameter schema](effector-slack-notify.md#rule-parameters-phase-1b), `text/template` rendering with the standard variables, neutral default wording |
+| 4 | ui | Target scheme dropdown narrowed by the chosen action; a form built from the action's parameter schema (enums as dropdowns, toggles, template text areas with variables, locked fields read-only with the operator's value) |
+
 ## Throwaway local setup (step 5)
 
 A directory outside the repositories, for example `~/repos/cs/ccf/effector-sandbox/`, that can

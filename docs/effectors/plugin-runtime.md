@@ -94,6 +94,7 @@ message EffectRequest {
   google.protobuf.Struct action_config = 2;
   bytes effect_document = 3;             // the effect object (not the whole webhook body), as JSON
   string on_clear = 4;                   // the action's on_clear, else the capability default
+  google.protobuf.Struct params = 5;     // merged rule params: schema defaults < operator defaults < rule, locks applied
 }
 
 message Result {

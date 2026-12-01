@@ -156,7 +156,12 @@ row whatever its remote config mode. At the per-agent instance cap, registration
       "on-clear": "resolve",
       "publish-targets": true,
       "supports-exceptions": false,
-      "observations": []
+      "observations": [],
+      "params": {
+        "schema": { "type": "object", "properties": { "layout": { "type": "string", "enum": ["short", "detailed"], "default": "detailed" } } },
+        "defaults": { "layout": "short" },
+        "locked": ["layout"]
+      }
     }
   ]
 }
@@ -173,7 +178,7 @@ Target patterns follow the [target pattern grammar](effector-interface.md#target
 | `200` | `{revision, delivery_keys: [{kid, alg: "Ed25519", public_key, status: current \| next}]}` |
 | `400` | Malformed body |
 | `409` | `base-url` differs from the agent's, the admin hasn't set one yet, or the agent is at its instance cap |
-| `422` | A malformed effect label, an empty or unknown rule kind (only `state`, `event`), an `on-clear` other than `revert`, `resolve`, `none`, a duplicate action name, a malformed target pattern, a target pattern using a scheme not in `target-schemes`, an invalid `value-pattern` |
+| `422` | A malformed effect label, an empty or unknown rule kind (only `state`, `event`), an `on-clear` other than `revert`, `resolve`, `none`, a duplicate action name, a malformed target pattern, a target pattern using a scheme not in `target-schemes`, an invalid `value-pattern`, a `params.schema` outside the [supported subset](action-parameters.md#the-parameter-schema), `params.defaults` that don't match it |
 | `403` | The agent is disabled |
 
 ### The agent's actions
@@ -292,7 +297,8 @@ content-type: application/json
     "action": {
       "rule-action-id": "act_55d1",
       "effector-action": "apply-branch-baseline",
-      "effect": "remediate-apply"
+      "effect": "remediate-apply",
+      "params": {}
     },
     "target": {
       "identity": "github-repo:github.com/acme/repo-1",
@@ -337,6 +343,7 @@ content-type: application/json
 | `applied` | What the agent last reported for this effect: generation, status, `links` and `refs`. The API is the only store of plugin state, so this is how a plugin gets its refs (a message ID, a check run ID) back after a restart |
 | `target` | `identity` as the rule produced it, split into `scheme` and `value` |
 | `action.effector-action` | The effector action to run. The effector looks up its plugin and config locally; neither is in the document |
+| `action.params` | The rule action's parameters, only what the rule set. The agent merges them with the schema and operator defaults and applies the operator's locks ([action parameters](action-parameters.md#how-parameters-reach-the-plugin)) |
 
 The document is self-contained so the effector can act without calling back. A plugin that
 needs more detail than the document carries calls the context route.

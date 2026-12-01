@@ -52,13 +52,38 @@ Plugin config (`plugins.<p>.config`):
 | `api_url` | no | Slack API base URL, for tests |
 | `directory_ttl` | no (`15m`) | How long the channel and user caches live |
 
-Action config (`plugins.<p>.actions.<a>.config`):
+Action config (`plugins.<p>.actions.<a>.config`), operator-only:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `template` | `detailed` | `short` (one line per stream) or `detailed` (status, labels, links) |
 | `mention` | — | Slack user group handles to mention in channel posts |
-| `title` | the rule's name | Message title override |
+
+### Rule parameters (phase 1b)
+
+The capability declares this `params_schema` ([action parameters](../action-parameters.md)).
+Everything a rule admin may want to word differently lives here; `template` and `title`
+moved here from the action config.
+
+| Path | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `layout` | enum `short`, `detailed` | `detailed` | One line per subject, or status, labels and links |
+| `style` | enum `neutral`, `good`, `bad`, `warning` | `neutral` | The open message's marker: ⚪, 🟢, 🔴, 🟡 |
+| `title` | template | `{{.Rule}}` | Message title |
+| `text` | template | `{{.Subject.Title}}` | The subject's message body while it matches |
+| `show_labels` | boolean | `true` | List the subject's labels (detailed layout) |
+| `on.activated.post` | boolean | `true` | Post a message for each subject that enters |
+| `on.repeated.reply` | boolean | `true` | Reply in each open message's thread on a repeat |
+| `on.repeated.text` | template | `Reminder {{.RepeatCount}}{{if .MaxRepeats}} of {{.MaxRepeats}}{{end}}: still matching.` | The reply |
+| `on.finished.reply` | boolean | `true` | Reply on the last repeat |
+| `on.finished.text` | template | `Reminder {{.RepeatCount}} of {{.MaxRepeats}}. No more reminders.` | The reply |
+| `on.cleared.resolve` | boolean | `true` | Edit a subject's message to resolved when it leaves (strikes the title, adds ✅) |
+| `on.cleared.reply` | boolean | `true` | Also reply in its thread |
+| `on.cleared.text` | template | `No longer matching.` | The reply |
+| `on.occurred.text` | template | `{{.Rule}}: {{.Subject.Title}}` | Event rules: the one message |
+
+Template variables are the [standard set](../action-parameters.md#templates). The default
+wording is **neutral** ("matching since", no 🔴): the plugin can't know whether a match is
+good or bad; the rule admin says so with `style` and the text.
 
 Bot scopes: `chat:write`, `chat:write.public`, `im:write`, `users:read`, `users:read.email`,
 `channels:read`, `groups:read`.

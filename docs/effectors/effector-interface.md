@@ -185,7 +185,8 @@ An effector action is a named, operator-defined use of an effector plugin, under
 | `rule_kinds` | Optional: narrow to `state` or `event`. Defaults to what the plugin supports for that effect |
 | `on_clear`, `on_stale`, `targets_refresh` | Overrides ([above](#defaults-and-overrides)) |
 | `publish_targets` | Optional, default `false`. Publish the targets the plugin can list, for the rule builder's dropdown ([below](#published-targets)) |
-| `config` | Action config, passed to the plugin with every effect for this action |
+| `config` | Action config, passed to the plugin with every effect for this action. Operator-only: rules never see or set it |
+| `params.defaults`, `params.locked` | Optional: defaults for the rule parameters the plugin declares, and the ones rules can't set ([action parameters](action-parameters.md#operator-controls)) |
 
 ### Effect types
 
@@ -451,6 +452,7 @@ message Capability {
   bytes action_config_schema = 5;      // JSON Schema, for docs and `validate`
   bool supports_exceptions = 6;
   repeated ObservationType observations = 7;
+  bytes params_schema = 8;             // JSON Schema subset for rule action params (action-parameters.md)
 }
 
 message TargetScheme {
@@ -536,6 +538,8 @@ sees that a person should know about (a bypass, a rejected fix) goes back as an 
    against each action's registered rule kinds and `on_clear`.
 11. **Target patterns** follow one grammar, implemented in one public package
     ([above](#target-pattern-grammar)).
+12. **Rule parameters.** Capabilities can declare a parameter schema; operators set defaults
+    and locks per action; rules set the rest ([action parameters](action-parameters.md)).
 
 ## Open questions
 

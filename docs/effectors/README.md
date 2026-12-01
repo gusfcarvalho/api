@@ -30,6 +30,7 @@ Read them in this order. Each one ends with its own open questions.
 | [Events and states](events-and-states.md) | Every state rules can test and every event they can react to, per source, and how the API computes each | checking what a rule can react to |
 | [Wire interface](wire-interface.md) | The API ↔ agent protocol for effectors: registration, webhooks, effect document, callbacks, delivery guarantees | building the API side or the agent's effector support |
 | [Effector interface](effector-interface.md) | Effectors as agents: the `effector` block, effector plugins and actions, remote config, validation, the plugin gRPC contract | operating an effector or writing a plugin |
+| [Action parameters](action-parameters.md) | How a rule shapes what its action does (wording, layout, per-transition behaviour) within a plugin-declared schema and operator locks; choosing targets instead of typing them | designing the rule builder or a plugin's parameters |
 | [Plugin runtime](plugin-runtime.md) | How the agent runs effector plugins: processes, listener, gRPC messages, status flow, timeouts, ordering, retries | implementing the agent side or a plugin |
 | [LLDs: API](lld/api.md), [agent](lld/agent.md), [effector-slack-notify](lld/effector-slack-notify.md), [UI](lld/ui.md) | Phase 1 low-level designs: code layout, models, routes, PRs | implementing phase 1 |
 | [Implementation order](lld/implementation-order.md) | Phase 1 order across repositories, the end-to-end scenario, what needs a person | planning phase 1 |
@@ -45,7 +46,7 @@ Read them in this order. Each one ends with its own open questions.
 | **Trigger** | The *when* of a rule: a **source** (evidence, risk, workflow, SSP, catalog) and either a CEL **condition** over its subjects (`when`) or **event types** with an optional CEL filter (`on`, `if`). |
 | **State rule** | Its trigger is a condition that holds or doesn't ("evidence is failing"). Its effects turn on and off. |
 | **Event rule** | Its trigger is something that happens ("a catalog control changed"). Each occurrence produces a one-off effect. |
-| **Rule action** | The *do* of a rule: which **effector**, which of its **effector actions**, which target, and an optional delay. No config. |
+| **Rule action** | The *do* of a rule: which **effector**, which of its **effector actions**, which target, timing, and optional **parameters** within the plugin's schema ([action parameters](action-parameters.md)). |
 | **Target** | What an action acts on, as an identity `scheme:value` (`github-repo:github.com/acme/repo-1`, `slack-channel:#platform`). Fixed in the rule, or computed by a CEL expression from whatever triggered it. |
 | **Effect** | The live record of one rule action on one target: desired state, generation, the subjects that caused it, and what the effector reports back. |
 | **Effector** | A CCF **agent** running effector plugins, in the customer's environment. It receives effects and runs its effector actions. The same agent can also run collector plugins. |

@@ -206,12 +206,14 @@ A rule action names **one effector** and **one of that effector's actions**, plu
 | `delay` | State rules only: how long a subject must have counted (after `for`) before it counts for this action too. Per subject and target, like `for`. Gives escalation: notify now, block after 7 days |
 | `repeat` | State rules only, optional: while the effect stays active, deliver it again at this interval (`24h`). The plugin decides what a repeat means: a reminder message, re-asserting a block, retrying a fix |
 | `max_repeats` | Optional, with `repeat`: stop repeating after this many repeats. The effect becomes `finished` ([below](#how-often-an-action-fires)) |
+| `params` | Optional: values for the parameters the effector action's plugin declares and its operator doesn't lock (wording, layout, what to do on each transition). Checked against the registered schema on save ([action parameters](action-parameters.md)) |
 
-There's **no plugin configuration in the rule**. Everything about *how* to act (which
-plugin, its settings, whether to revert on clear) belongs to the effector action, defined
-in the agent's config by its operator. Everything about *when* and *how often* (`for`,
-`delay`, `repeat`) belongs to the rule. A rule says *when*, *how often*, *which effector
-action* and *on what*.
+*How* to act is split. The effector action, defined in the agent's config by its operator,
+owns which plugin, its credentials and settings, the allowed targets, whether to revert on
+clear, and which parameters rules may change. The rule owns *when* and *how often* (`for`,
+`delay`, `repeat`), *which effector action*, *on what*, and the **parameters** the operator
+leaves open: what a message says, its layout, what to do on each transition
+([action parameters](action-parameters.md)).
 
 ### How often an action fires
 
@@ -329,6 +331,7 @@ Where each field comes from:
 | `effect` | The operator | One of the effect types the plugin's manifest (`Describe()`) declares; the agent refuses the config otherwise |
 | `targets.include`, `targets.exclude` | The operator | An allowlist of patterns over the target schemes the plugin declares |
 | `config` | The operator | The plugin's config schema, checked by `ValidateAction()` |
+| `params.defaults`, `params.locked` | The operator | The plugin's parameter schema ([action parameters](action-parameters.md#operator-controls)) |
 
 The effector registers its actions with the API: name, description, effect type,
 allowed targets (with each scheme's value format), and the rule kinds it supports. **The config itself never leaves the
@@ -344,8 +347,9 @@ This answers both "where does the config come from" and "how is it validated":
 | What the API validates | That the agent exists and registered the named action, that the target is within the action's targets, and that the action registered the rule's kind (state or event) |
 | Changing the "how" | Change the agent's config (file or overlay). Every rule using that action picks it up |
 
-The trade-off: a rule admin can't tweak an action per rule (a different Slack template for
-one rule). They pick another effector action, or ask the operator to add one.
+A rule admin can tweak an action per rule (a different Slack wording for one rule) through
+its **parameters**, as far as the plugin declares them and the operator leaves them unlocked
+([action parameters](action-parameters.md)). Anything else needs another effector action.
 
 ### One action, one effector, one webhook
 
@@ -428,8 +432,11 @@ against it.
 
 ### Picking a fixed target
 
-For a fixed `identity`, the rule builder offers a **dropdown** when it can, and free text
-otherwise:
+Picking the effector action first narrows the target **scheme** to a dropdown of the schemes
+that action accepts (declared by its plugin and present in its `targets.include`), so a rule
+can't pick a scheme its action would reject ([action parameters](action-parameters.md#targets-in-the-rule-builder)).
+For the value of a fixed `identity`, the rule builder offers a **dropdown** when it can, and
+free text otherwise:
 
 - **Published targets.** An effector action can publish the targets its plugin can list
   (the Slack channels the bot is in, the repositories the GitHub App can see), filtered by
